@@ -97,6 +97,16 @@ pub(crate) fn replaceable(text: &str) -> bool {
     }
 }
 
+/// The drive of `cwd` on Windows. There `-I/inc`, `/src/a.c` and MSYS2's
+/// built-in `/mingw64/include` name another directory on each drive, and no
+/// argument says which.
+pub(crate) fn drive(cwd: &Path) -> Option<&std::ffi::OsStr> {
+    match cwd.components().next()? {
+        std::path::Component::Prefix(prefix) => Some(prefix.as_os_str()),
+        _ => None,
+    }
+}
+
 /// `path` with its links resolved, as a compiler could write it.
 pub(crate) fn canonical(path: &Path) -> Option<std::path::PathBuf> {
     let real = path.canonicalize().ok()?;

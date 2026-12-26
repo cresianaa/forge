@@ -1271,6 +1271,9 @@ fn compute_direct_keys(
     for name in KEY_ENV {
         both(std::env::var_os(name).unwrap_or_default().as_encoded_bytes());
     }
+    if let Some(drive) = native_fs::drive(cwd) {
+        both(drive.as_encoded_bytes());
+    }
     let [h_shared, h_exact] = &mut keys;
     for name in DIRECT_INCLUDE_ENV {
         let val = std::env::var_os(name).unwrap_or_default();
@@ -2809,7 +2812,13 @@ fn infer_language(c: &Compile, driver: &str) -> Option<&'static str> {
     }
 }
 
-fn system_include_dirs(compiler: &Path, info: &CompilerInfo, c: &Compile, driver: &str) -> Option<SystemSearchDirs> {
+fn system_include_dirs(
+    compiler: &Path,
+    info: &CompilerInfo,
+    c: &Compile,
+    driver: &str,
+    cwd: &Path,
+) -> Option<SystemSearchDirs> {
     let lang = infer_language(c, driver)?;
     let mut query_flags: Vec<String> = vec!["-x".into(), lang.into()];
     let mut it = c.options.iter();
@@ -2843,6 +2852,9 @@ fn system_include_dirs(compiler: &Path, info: &CompilerInfo, c: &Compile, driver
         h.field(info.identity.as_bytes());
         for f in &query_flags {
             h.field(f.as_bytes());
+        }
+        if let Some(drive) = native_fs::drive(cwd) {
+            h.field(drive.as_encoded_bytes());
         }
         crate::wrapper::memo_dir(&session).join(format!("ccinc3-{}", h.hex()))
     });
@@ -3001,7 +3013,7 @@ fn collect_search_dirs(
     cwd: &Path,
 ) -> Option<SearchDirs> {
     let lang = infer_language(c, driver)?;
-    let sys = system_include_dirs(compiler, info, c, driver)?;
+    let sys = system_include_dirs(compiler, info, c, driver, cwd)?;
     let (mut iquote, mut user_i, mut isystem, mut idirafter) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut forced_includes = Vec::new();
     let mut it = c.options.iter();
@@ -3888,6 +3900,26 @@ mod tests {
             write("a.cfg", text);
             assert!(hashed(&config).is_none(), "{text}");
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `-I/inc` is on the drive of the working directory.
+    #[cfg(windows)]
+    #[test]
+    fn direct_keys_hold_the_drive() {
+        let dir = crate::store::test_dir("native-direct-drive").canonicalize().unwrap();
+        let args: Vec<OsString> = ["-c", "-I/inc", "a.c", "-o", "a.o"].map(Into::into).to_vec();
+        let c = parse(&args).unwrap();
+        let shared = |cwd: &str| {
+            fs::create_dir_all(cwd).unwrap();
+            fs::write(Path::new(cwd).join("a.c"), "#include <a.h>\n").unwrap();
+            compute_direct_keys(&c, "id", "cc", &[(cwd.to_string(), CWD_PLACEHOLDER)], &[], Path::new(cwd)).unwrap().shared
+        };
+        // `D:` and `\\?\D:` stand in for two drives.
+        let verbatim = dir.to_str().unwrap();
+        let plain = verbatim.strip_prefix(r"\\?\").unwrap();
+        assert_eq!(shared(&format!(r"{plain}\one")), shared(&format!(r"{plain}\two")));
+        assert_ne!(shared(plain), shared(verbatim));
         fs::remove_dir_all(dir).unwrap();
     }
 
