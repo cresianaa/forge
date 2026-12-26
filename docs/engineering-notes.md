@@ -2707,6 +2707,13 @@ The DLL checks the installed archive before using its packaged copy. Missing
 tools, unrecognized archive layouts, changed inputs and debug links use the
 original rlibs. Application builds use the installed rustc sysroot.
 
+rustc turns function sections off for windows-gnu because of GNU ld, so
+`--gc-sections` keeps whole objects. When the Rust flags name LLD
+(`-Clink-arg=-fuse-ld=lld`) and no `-Zfunction-sections`, Forge gives each
+function its own COMDAT and LLD drops what the program does not reach: a
+127 MB debug executable became 52 MB. `-Zfunction-sections=no` restores
+rustc's default.
+
 x86-64 functions with AVX, AVX2, or FMA lower 256-bit vectors directly onto
 YMM registers (`Type::V256`) with VEX encodings across Linux, macOS, and Win64,
 inserting `vzeroupper` at non-AVX call and return boundaries. Win64 functions

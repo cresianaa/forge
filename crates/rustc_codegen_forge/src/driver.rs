@@ -494,7 +494,9 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         // stay on one thread via `compile_functions_with_layout`'s
         // `1 + insts / 2000` threshold.
         threads: 0,
-        function_sections: tcx.sess.opts.unstable_opts.function_sections.unwrap_or(tcx.sess.target.function_sections),
+        function_sections: tcx.sess.opts.unstable_opts.function_sections.unwrap_or_else(|| {
+            tcx.sess.target.function_sections || mingw_with_lld(&tcx.sess.target, &tcx.sess.opts.cg.link_args)
+        }),
         import_redirects: allocator_redirects(tcx),
         private_statics: Vec::new(),
         inline_policy: size_policy(tcx),
@@ -512,6 +514,19 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
             arg.strip_prefix("-Wl,").unwrap_or(arg).split(',').any(|s| matches!(s, "--emit-relocs" | "-q"))
         }),
     }
+}
+
+/// Does this windows-gnu crate link with LLD? rustc turns function sections
+/// off for the target because of GNU ld (rust-lang/rust#13846), so the
+/// `--gc-sections` it passes finds one `.text` per object and keeps all of
+/// it. LLD drops an unreachable COMDAT together with its unwind entries: a
+/// debug executable gets less than half as large. Only the Rust flags of the
+/// build name the linker, and Cargo gives the same ones to every crate of a
+/// target, so libraries and the executable agree.
+fn mingw_with_lld(target: &rustc_target::spec::Target, link_args: &[String]) -> bool {
+    target.is_like_windows
+        && target.env == rustc_target::spec::Env::Gnu
+        && link_args.iter().any(|a| matches!(a.as_str(), "-fuse-ld=lld" | "-fuse-ld=lld.exe"))
 }
 
 /// Which functions keep a frame record: the target's default ratcheted by
@@ -1875,6 +1890,22 @@ fn proc_macros_and_build_scripts_run_during_the_build() {
     assert!(!runs_during_build(&[Executable], "build_script_build", true, cargo));
     assert!(!runs_during_build(&[Executable], "build_script_build", false, no_cargo));
     assert!(!runs_during_build(&[Rlib], "build_script_utils", false, cargo));
+}
+
+/// GNU ld must keep one `.text` per object, and other targets already have
+/// their own default.
+#[test]
+fn only_mingw_with_lld_gets_function_sections_by_default() {
+    use rustc_target::spec::{Target, TargetTuple};
+    let with = |triple: &str, args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        mingw_with_lld(&Target::expect_builtin(&TargetTuple::from_tuple(triple)), &args)
+    };
+    assert!(with("x86_64-pc-windows-gnu", &["-Wl,--stack,8388608", "-fuse-ld=lld"]));
+    assert!(!with("x86_64-pc-windows-gnu", &[]));
+    assert!(!with("x86_64-pc-windows-gnu", &["-fuse-ld=bfd"]));
+    assert!(!with("x86_64-pc-windows-msvc", &["-fuse-ld=lld"]));
+    assert!(!with("x86_64-unknown-linux-gnu", &["-fuse-ld=lld"]));
 }
 
 #[test]
