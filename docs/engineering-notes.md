@@ -699,12 +699,21 @@ which cc-rs runs for `*-windows-gnu` targets. A clean debug build of
 every object in it (Ryzen 5 5600). What is different there:
 
 * An alias is a hard link of `forge.exe` named `gcc.exe`, `cc.exe`, ..., in a
-  directory below `$FORGE_HOME/cache/native-wrappers` whose name covers the
-  executable, or a copy where Forge is on another volume. The directories of a
-  Forge that has been replaced are removed when new ones are made. Only names
-  whose compiler is on `PATH` get an alias, and `cl.exe` never does.
+  directory below `$FORGE_HOME/cache/native-wrappers`, or a copy where Forge is
+  on another volume. Only names whose compiler is on `PATH` get an alias, and
+  `cl.exe` never does.
+* CMake writes the full path of an alias into its build tree, so a path stays
+  valid: the directory is named after the path of `forge.exe`, and after an
+  update of Forge each alias in it is replaced in its place, also while it
+  runs. So are those of the same Forge for other compilers, and those of a
+  Forge that is no longer there. Outside a build of Forge an alias runs the
+  first real compiler of its name on `PATH`.
 * There is no `exec`: what is not cached runs as a child process with the
-  same standard streams, exit code and command line, byte for byte.
+  same standard streams, exit code and command line, byte for byte. It ends
+  with its alias when that is killed (a job object with kill-on-close, which
+  is taken off when the compiler is done).
+* `-I/inc` is on the current drive, so an object is found again without the
+  preprocessor on the same drive only.
 * A response file (`@args`) is read, and is an input like any other. One that
   versions of the compilers read in different ways goes to the compiler
   unread, as do arguments with `*` or `?`, which a MinGW program expands.

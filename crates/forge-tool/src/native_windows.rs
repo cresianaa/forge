@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -17,8 +17,10 @@ use crate::hash::Hasher;
 use crate::native_cache::WRAPPER_DIR;
 use crate::store::{self, FileIdentity};
 
-/// In each alias directory: the `forge.exe` it was made from.
+/// In each alias directory: the path of the `forge.exe` it is for.
 const ORIGIN: &str = "origin";
+/// The extension of an alias that was replaced while it ran.
+const REPLACED: &str = "old";
 
 /// The first `<name>.exe` of these directories.
 pub(crate) fn find(path: &[PathBuf], name: &OsStr) -> Option<PathBuf> {
@@ -45,78 +47,106 @@ pub(crate) fn own_alias() -> Option<OsString> {
 
 /// A directory that has every name in `drivers` as an alias of `forge`.
 ///
-/// Its name covers the executable: a hard link still names the old file once
-/// Forge is updated. The time of the last status change is left out, because
-/// a new link sets it.
+/// CMake writes the full path of the compiler into a build tree, so a path
+/// that was given out once stays an alias. The directory's name covers the
+/// path of `forge` and not the file. A hard link still names the old file
+/// after an update, so each one is checked and replaced in its place.
 pub(crate) fn alias_dir(root: &Path, forge: &Path, drivers: &[&str]) -> Option<PathBuf> {
     let id = FileIdentity::from_path(forge)?;
-    let origin = format!("{}\n{}\n", forge.to_str()?, version_of(&id));
+    let path = forge.to_str()?;
     let mut hash = Hasher::derive_key("forge store v2 native wrapper dir");
-    hash.field(&origin);
+    hash.field(path.to_ascii_lowercase());
     for driver in drivers {
         hash.field(driver);
     }
     let dir = root.join(hash.hex());
-    let fresh = !dir.join(ORIGIN).is_file();
-    if fresh {
-        store::create_private_dir_all(&dir).ok()?;
-        fs::write(dir.join(ORIGIN), &origin).ok()?;
+    store::create_private_dir_all(&dir).ok()?;
+    let origin = dir.join(ORIGIN);
+    if !fs::read_to_string(&origin).is_ok_and(|text| is_origin(&text, path)) {
+        fs::write(origin, path).ok()?;
     }
     let mut source = forge.to_owned();
+    let mut changed = false;
     for driver in drivers {
         let alias = dir.join(format!("{driver}.exe"));
-        if !make_alias(&alias, &source, &id) {
-            return None;
+        if !is_alias(&alias, &id) {
+            if !replace(&alias, &source, &id) {
+                return None;
+            }
+            changed = true;
         }
         // On another volume than Forge there is one copy, and links to it.
         if !FileIdentity::from_path(&source)?.same_file(&FileIdentity::from_path(&alias)?) {
             source = alias;
         }
     }
-    if fresh {
-        remove_old(root, &dir);
+    if changed {
+        update_others(root, &dir, path, &source, &id);
     }
+    remove_replaced(&dir);
     Some(dir)
 }
 
-fn version_of(id: &FileIdentity) -> String {
-    format!("{}:{}:{}:{}:{}", id.dev, id.ino, id.len, id.mtime, id.mtime_nsec)
+fn is_origin(text: &str, forge: &str) -> bool {
+    text.lines().next().is_some_and(|path| path.eq_ignore_ascii_case(forge))
 }
 
-/// Another process may be making the same alias.
-fn make_alias(alias: &Path, source: &Path, forge: &FileIdentity) -> bool {
-    // A copy keeps the time of the last write.
-    let good = |file: &Path| {
-        FileIdentity::from_path(file).is_some_and(|now| {
-            now.same_file(forge) || (now.len, now.mtime, now.mtime_nsec) == (forge.len, forge.mtime, forge.mtime_nsec)
-        })
+/// Is `file` a link or a copy of `forge`? A copy keeps the time of the last
+/// write.
+fn is_alias(file: &Path, forge: &FileIdentity) -> bool {
+    FileIdentity::from_path(file).is_some_and(|now| {
+        now.same_file(forge) || (now.len, now.mtime, now.mtime_nsec) == (forge.len, forge.mtime, forge.mtime_nsec)
+    })
+}
+
+/// Puts `source` in the place of `alias` in one step: who starts it gets the
+/// old one or the new one. Another process may be doing the same.
+fn replace(alias: &Path, source: &Path, forge: &FileIdentity) -> bool {
+    let new = store::temp_sibling(alias);
+    // A copy would be written into what a killed process left there, which
+    // can be a link.
+    let _ = fs::remove_file(&new);
+    let made = match fs::hard_link(source, &new) {
+        Ok(()) => true,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
+        Err(_) => fs::copy(source, &new).is_ok(),
     };
-    if good(alias) || (fs::hard_link(source, alias).is_ok() && good(alias)) || good(alias) {
-        return true;
+    let placed = made && is_alias(&new, forge) && (fs::rename(&new, alias).is_ok() || {
+        // Windows keeps the last name of a program that runs. Give it one more.
+        let old = store::temp_sibling(alias).with_extension(REPLACED);
+        fs::hard_link(alias, old).is_ok() && fs::rename(&new, alias).is_ok()
+    });
+    if !placed {
+        let _ = fs::remove_file(&new);
     }
-    let tmp = store::temp_sibling(alias);
-    let made = fs::copy(source, &tmp).is_ok() && good(&tmp) && fs::rename(&tmp, alias).is_ok();
-    if !made {
-        let _ = fs::remove_file(&tmp);
-    }
-    made || good(alias)
+    placed || is_alias(alias, forge)
 }
 
-/// Removes the aliases of a Forge that is no longer there: each directory
-/// keeps a whole old executable alive. Aliases in use cannot be deleted.
-fn remove_old(root: &Path, keep: &Path) {
-    for dir in fs::read_dir(root).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|dir| dir != keep) {
+/// Replaces the aliases in the other directories of this `forge`, which are
+/// for other drivers or by an earlier version, and of any that is no longer
+/// there. This also lets go of the executables they were made from.
+fn update_others(root: &Path, own: &Path, forge: &str, source: &Path, id: &FileIdentity) {
+    for dir in files(root).filter(|dir| dir != own) {
         let Ok(origin) = fs::read_to_string(dir.join(ORIGIN)) else { continue };
-        let Some((forge, version)) = origin.trim_end().split_once('\n') else { continue };
-        if FileIdentity::from_path(Path::new(forge)).is_some_and(|id| version_of(&id) == version) {
-            continue;
-        }
-        let aliases = fs::read_dir(&dir).into_iter().flatten().flatten().map(|entry| entry.path());
-        let gone = aliases.filter(|file| file.extension() == Some(OsStr::new("exe"))).all(|file| fs::remove_file(file).is_ok());
-        if gone && fs::remove_file(dir.join(ORIGIN)).is_ok() {
-            let _ = fs::remove_dir(&dir);
+        let gone = || origin.lines().next().is_some_and(|path| Path::new(path).try_exists().is_ok_and(|there| !there));
+        if is_origin(&origin, forge) || gone() {
+            for alias in files(&dir).filter(|file| file.extension() == Some(OsStr::new("exe")) && !is_alias(file, id)) {
+                replace(&alias, source, id);
+            }
+            remove_replaced(&dir);
         }
     }
+}
+
+/// One that still runs cannot be removed.
+fn remove_replaced(dir: &Path) {
+    for file in files(dir).filter(|file| file.extension() == Some(OsStr::new(REPLACED))) {
+        let _ = fs::remove_file(file);
+    }
+}
+
+fn files(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path())
 }
 
 // ---------------------------------------------------------------------------
@@ -391,16 +421,30 @@ pub(crate) mod tests {
     use super::*;
     use std::time::Duration;
 
+    /// Puts another file in the place of `forge`, as an update does.
+    fn update(forge: &Path, text: impl AsRef<[u8]>) {
+        let new = forge.with_extension("new");
+        fs::write(&new, text).unwrap();
+        fs::rename(&new, forge).unwrap();
+    }
+
+    /// The files in `dir` other than aliases and what says where they are from.
+    fn leftovers(dir: &Path) -> Vec<PathBuf> {
+        let files = fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path());
+        files.filter(|file| file.extension() != Some(OsStr::new("exe")) && file.file_name() != Some(OsStr::new(ORIGIN))).collect()
+    }
+
     #[test]
     fn aliases_follow_the_executable() {
         let dir = store::test_dir("native-aliases");
         let (root, forge) = (dir.join("native-wrappers"), dir.join("forge.exe"));
         fs::write(&forge, "one").unwrap();
         let first = alias_dir(&root, &forge, &["cc", "gcc"]).unwrap();
-        // A new link changes the file's status, and not the directory's name.
-        assert_eq!(alias_dir(&root, &forge, &["cc", "gcc"]).unwrap(), first);
+        let capital = dir.join("FORGE.exe");
+        assert_eq!(alias_dir(&root, &capital, &["cc", "gcc"]).unwrap(), first);
         assert!(FileIdentity::from_path(&first.join("gcc.exe")).unwrap().same_file(&FileIdentity::from_path(&forge).unwrap()));
-        assert_ne!(alias_dir(&root, &forge, &["cc"]).unwrap(), first);
+        let fewer = alias_dir(&root, &forge, &["cc"]).unwrap();
+        assert_ne!(fewer, first);
 
         // An alias that is another file is replaced.
         fs::remove_file(first.join("cc.exe")).unwrap();
@@ -408,17 +452,94 @@ pub(crate) mod tests {
         assert_eq!(alias_dir(&root, &forge, &["cc", "gcc"]).unwrap(), first);
         assert_eq!(fs::read(first.join("cc.exe")).unwrap(), b"one");
 
-        // Forge's update puts another file in its place. The old aliases go,
-        // those of another Forge stay.
-        let other = dir.join("other.exe");
+        // Two more Forges, and a directory as earlier versions made them.
+        let (other, gone, earlier) = (dir.join("other.exe"), dir.join("gone.exe"), root.join("earlier"));
         fs::write(&other, "other").unwrap();
+        fs::write(&gone, "gone").unwrap();
         let others = alias_dir(&root, &other, &["cc"]).unwrap();
-        fs::write(dir.join("new.exe"), "two, longer").unwrap();
-        fs::rename(dir.join("new.exe"), &forge).unwrap();
-        let second = alias_dir(&root, &forge, &["cc", "gcc"]).unwrap();
-        assert_ne!(second, first);
-        assert_eq!(fs::read(second.join("gcc.exe")).unwrap(), b"two, longer");
-        assert!(!first.exists() && others.join("cc.exe").exists());
+        let orphans = alias_dir(&root, &gone, &["cc"]).unwrap();
+        fs::remove_file(&gone).unwrap();
+        fs::create_dir(&earlier).unwrap();
+        fs::write(earlier.join(ORIGIN), format!("{}\n1:2:3:4:5\n", forge.display())).unwrap();
+        fs::write(earlier.join("gcc.exe"), "zero").unwrap();
+
+        // Build trees keep the full path of an alias. After an update it is
+        // the new Forge, wherever the old one was.
+        update(&forge, "two, longer");
+        assert_eq!(alias_dir(&root, &forge, &["cc", "gcc"]).unwrap(), first);
+        for alias in [first.join("cc.exe"), first.join("gcc.exe"), fewer.join("cc.exe"), orphans.join("cc.exe"), earlier.join("gcc.exe")] {
+            assert_eq!(fs::read(&alias).unwrap(), b"two, longer", "{}", alias.display());
+            assert_eq!(leftovers(alias.parent().unwrap()), Vec::<PathBuf>::new());
+        }
+        assert_eq!(fs::read(others.join("cc.exe")).unwrap(), b"other", "the other Forge is still there");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Windows does not let go of the last name of a program that runs.
+    #[test]
+    fn an_alias_in_use_is_replaced() {
+        let dir = store::test_dir("native-alias-in-use");
+        let (root, forge) = (dir.join("native-wrappers"), dir.join("forge.exe"));
+        let shell = Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
+        fs::write(&forge, fs::read(shell).unwrap()).unwrap();
+        let aliases = alias_dir(&root, &forge, &["cc"]).unwrap();
+        let mut running = std::process::Command::new(aliases.join("cc.exe"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        update(&forge, "two");
+        assert_eq!(alias_dir(&root, &forge, &["cc"]).unwrap(), aliases);
+        assert_eq!(fs::read(aliases.join("cc.exe")).unwrap(), b"two");
+        assert!(running.try_wait().unwrap().is_none() && leftovers(&aliases).len() == 1);
+
+        drop(running.stdin.take());
+        running.wait().unwrap();
+        assert_eq!(alias_dir(&root, &forge, &["cc"]).unwrap(), aliases);
+        assert_eq!(leftovers(&aliases), Vec::<PathBuf>::new());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn many_can_make_and_replace_aliases_at_once() {
+        const VERSIONS: usize = 12;
+        let dir = store::test_dir("native-aliases-at-once");
+        let (root, forge) = (dir.join("native-wrappers"), dir.join("forge.exe"));
+        fs::write(&forge, "version 0").unwrap();
+        let drivers = ["cc", "gcc", "g++"];
+        let first = std::sync::Barrier::new(6);
+        let made = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..6).map(|_| scope.spawn(|| { first.wait(); alias_dir(&root, &forge, &drivers) })).collect();
+            threads.into_iter().map(|thread| thread.join().unwrap().unwrap()).collect::<HashSet<_>>()
+        });
+        assert_eq!(made.len(), 1);
+        let aliases = made.into_iter().next().unwrap();
+
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            use std::sync::atomic::Ordering::Relaxed;
+            for _ in 0..4 {
+                scope.spawn(|| while !done.load(Relaxed) {
+                    // `None` where Forge was replaced in the middle of it.
+                    assert!(alias_dir(&root, &forge, &drivers).is_none_or(|dir| dir == aliases));
+                });
+            }
+            // What a build starts is there at any time, and whole.
+            scope.spawn(|| while !done.load(Relaxed) {
+                let text = fs::read_to_string(aliases.join("gcc.exe"));
+                assert!(text.as_ref().is_ok_and(|text| text.starts_with("version ")), "{text:?}");
+            });
+            for version in 1..VERSIONS {
+                update(&forge, format!("version {version}"));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            done.store(true, Relaxed);
+        });
+        assert_eq!(alias_dir(&root, &forge, &drivers).unwrap(), aliases);
+        for driver in drivers {
+            assert_eq!(fs::read_to_string(aliases.join(format!("{driver}.exe"))).unwrap(), format!("version {}", VERSIONS - 1));
+        }
+        assert_eq!(leftovers(&aliases), Vec::<PathBuf>::new());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -430,9 +551,11 @@ pub(crate) mod tests {
         let id = FileIdentity::from_path(&forge).unwrap();
         let alias = dir.join("cc.exe");
         fs::copy(&forge, &alias).unwrap();
-        assert!(make_alias(&alias, &dir.join("absent"), &id), "a copy is recognized by its size and time");
+        assert!(is_alias(&alias, &id), "a copy is recognized by its size and time");
         fs::write(&alias, "forged").unwrap();
-        assert!(!make_alias(&alias, &dir.join("absent"), &id));
+        assert!(!is_alias(&alias, &id));
+        assert!(!replace(&alias, &dir.join("absent"), &id));
+        assert_eq!(fs::read(&alias).unwrap(), b"forged", "the old one stays when there is no new one");
         fs::remove_dir_all(dir).unwrap();
     }
 
