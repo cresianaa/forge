@@ -67,6 +67,7 @@ mod native_cache;
 #[cfg(unix)]
 mod native_objects;
 mod noop_seal;
+mod pe_reach;
 mod power;
 mod private_tmp;
 mod s3;

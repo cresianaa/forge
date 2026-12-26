@@ -504,6 +504,19 @@ fn scan_elf(data: &[u8], hit: &mut dyn FnMut(&str) -> bool) -> bool {
 // ------------------------------------------------------------------- PE
 
 fn scan_pe(data: &[u8], hit: &mut dyn FnMut(&str) -> bool) -> bool {
+    // A GNU-linked macro has all of std in it: only what its code reaches
+    // tells it from a pure one.
+    if let Some(reached) = crate::pe_reach::reached(data) {
+        for (dll, sym) in &reached.imports {
+            if (is_impure_windows_dll(dll) && hit(dll))
+                || (is_impure_windows_import(sym) && hit(sym.strip_prefix('_').unwrap_or(sym)))
+            {
+                return true;
+            }
+        }
+        return reached.symbols.iter().any(|sym| is_impure_rust_defined_symbol(sym) && hit(rust_symbol_label(sym)));
+    }
+
     const MAX_PE_IMPORT_DESCRIPTORS: usize = 512;
     const MAX_PE_IMPORT_THUNKS: usize = 65_536;
 
