@@ -17,6 +17,7 @@
 //! * `FORGE_NO_ALLOC_REDIRECT=1`   an executable calls the `__rust_alloc` shim, not `__rdl_alloc`
 //! * `FORGE_NO_ALLOC_FAST_PATH=1`  no direct `malloc`/`free`/`realloc` (64-bit Apple and Linux GNU/musl targets)
 //! * `FORGE_NO_MIMALLOC=1`  on Windows, leave rustc and the backend on the process heap (`win_alloc`)
+//! * `FORGE_NO_MONO_AHEAD=1`  leave finding an executable's functions to rustc's one thread (`mono_ahead`)
 //! * `FORGE_EXPORT_RUST_SYMBOLS=1`  Mach-O executables keep exporting mangled Rust names
 //! * `FORGE_KEEP_LOCAL_LABELS=1`    Mach-O executables keep std's `GCC_except_table` labels and the aliases of folded functions
 //! * `FORGE_PGO_GEN=<dir>`          instrument compiled modules with MST edge counters writing `.fprof` profiles into `<dir>`
@@ -65,6 +66,7 @@ mod constant;
 mod driver;
 mod intrinsics;
 mod lto;
+mod mono_ahead;
 mod num;
 mod place;
 mod shims;
@@ -1708,6 +1710,7 @@ static DEFAULT_PARTITION: std::sync::OnceLock<PartitionFn> = std::sync::OnceLock
 /// its CGUs become one, so that the module holds the whole crate.
 fn partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> rustc_middle::mono::MonoItemPartitions<'_> {
     use rustc_middle::mono::{CodegenUnit, MonoItemPartitions};
+    mono_ahead::run(tcx);
     let parts = DEFAULT_PARTITION.get().expect("rustc's partitioning")(tcx, ());
     let sess = tcx.sess;
     if parts.codegen_units.len() <= 1

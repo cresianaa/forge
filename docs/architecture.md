@@ -48,7 +48,7 @@ Choices that keep it fast:
 - **Rust-only IR.** No generic metadata or debug intrinsics. Unwinding is one terminator (`invoke`) after an ordinary call. Each instruction is a fixed-size enum, and variable-length operands share one pool.
 - **Reuse rustc's MIR optimizer.** rustc already inlines and does GVN and SROA on MIR. Forge's passes handle what MIR cannot: CSE on address arithmetic, inlining after monomorphization, mem2reg after inlining, LICM, bounds-check elimination.
 - **Crate-wide optimization.** Optimized builds use rustc's local-ThinLTO hooks: the CGUs come back unoptimized and are linked into one module, so inlining crosses CGU boundaries and duplicated `#[inline]` bodies are optimized once.
-- **Parallelism.** Each CGU is lowered on rustc's thread pool and compiled on a worker. Functions inside a module are independent, so the backend also fans out per function. Threads come from a jobserver shared by every `forge` build on the machine. The module passes of the optimizer walk the functions on the same threads (`forge_ir::threads::map`) and apply what they found in function order.
+- **Parallelism.** Each CGU is lowered on rustc's thread pool and compiled on a worker. Functions inside a module are independent, so the backend also fans out per function. Threads come from a jobserver shared by every `forge` build on the machine. The module passes of the optimizer walk the functions on the same threads (`forge_ir::threads::map`) and apply what they found in function order. rustc collects the functions of an executable on one thread; the plugin makes the queries this needs ahead of it, on all of them (`mono_ahead`).
 - **One allocator on Windows.** rustc uses the process heap there, whose lock the threads of the backend would wait for. The plugin gives its rustc mimalloc instead (`win_alloc`), as rustc brings jemalloc on Linux and macOS.
 - **Direct encoding.** Instruction selection emits machine instructions that are encoded straight to bytes, with no assembler and no textual round-trip.
 
@@ -126,6 +126,7 @@ User-facing variables (`FORGE_HOME`, `FORGE_STORE`, `FORGE_POWER`, `FORGE_THREAD
 | `FORGE_NO_DEVIRT=1`, `FORGE_NO_ARGFACTS=1`, `FORGE_NO_FASTPATH=1`, `FORGE_NO_PARAM_MERGE=1` | Turn off individual optimizations (see [`forge-opt`](../crates/forge-opt/README.md)) |
 | `FORGE_NO_ALLOC_REDIRECT=1`, `FORGE_NO_ALLOC_FAST_PATH=1` | Executables call the `__rust_alloc` shim, and no direct `malloc` / `free` (64-bit Apple and Linux GNU/musl) |
 | `FORGE_NO_MIMALLOC=1` | On Windows, rustc and the plugin allocate from the process heap |
+| `FORGE_NO_MONO_AHEAD=1` | rustc finds the functions of an executable alone, on one thread |
 | `FORGE_AARCH64_FP16=0` | Promote `f16` arithmetic to `f32` on AArch64 (see [`f16`](f16.md)) |
 | `FORGE_AARCH64_DOTPROD=0` / `1` | AArch64: without / with `udot`/`sdot` whatever the target's baseline (on for Apple Silicon) |
 | `FORGE_NO_FAST_O0=1` | Disable the fast `-O0` backend codegen path (keep full regalloc and AArch64/x86-64 machine passes at `-O0`) |

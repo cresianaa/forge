@@ -2758,7 +2758,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
           "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD", "FORGE_LINKER", "FORGE_DEV_DYLIB",
           "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_CGU_CACHE",
           // Which allocator rustc and the plugin use, not what they compile.
-          "FORGE_NO_MIMALLOC",
+          "FORGE_NO_MIMALLOC", "FORGE_NO_MONO_AHEAD",
           // Read by the programs `FORGE_PGO_GEN` builds, when they exit.
           PGO_GEN_OUT_ENV,
           // Where `forge timings` collects events: what is built does not depend on it.
