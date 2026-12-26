@@ -1255,8 +1255,10 @@ pub(crate) fn valid_blob_id(s: &str) -> bool {
 /// Extension appended to cold single-link blobs compressed at rest with zstd.
 const COMPRESSED_BLOB_SUFFIX: &str = ".zst";
 
-/// Zstandard compression level used for cold local blobs (matches S3 L2 so
-/// compressed local blobs can be uploaded directly without re-compression).
+/// Zstandard compression level used for cold local blobs, the one S3 uploads
+/// are compressed at. An upload takes any `.zst` blob as it is, whatever its
+/// level: also those compressed when they were stored, at a lower one
+/// (`compact.rs`).
 const LOCAL_ZSTD_LEVEL: i32 = crate::s3::ZSTD_LEVEL;
 
 /// Maximum Zstandard decoder window log for local compressed blobs (32 MiB).
