@@ -695,7 +695,7 @@ forge build --release
 
 **C and C++ objects on Windows.** The same cache serves MinGW compilers,
 which cc-rs runs for `*-windows-gnu` targets. A clean debug build of
-`aws-lc-sys` and bundled SQLite took 34 to 38 s without it and 6 to 9 s with
+`aws-lc-sys` and bundled SQLite took 34 to 38 s without it and 6 to 11 s with
 every object in it (Ryzen 5 5600). What is different there:
 
 * An alias is a hard link of `forge.exe` named `gcc.exe`, `cc.exe`, ..., in a
