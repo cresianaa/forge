@@ -1509,7 +1509,7 @@ fn read_verified_file(path: &Path, sha: &str, size: u64, bytes: &mut Vec<u8>) ->
     Ok(file)
 }
 
-const STREAM_BUF_SIZE: usize = 64 * 1024;
+const STREAM_BUF_SIZE: usize = 256 * 1024;
 
 fn verify_file_stream(file: &mut fs::File, sha: &str, size: u64, buf: &mut Vec<u8>) -> io::Result<()> {
     buf.resize(STREAM_BUF_SIZE, 0);
@@ -1627,7 +1627,9 @@ fn decompress_and_verify<R: Read>(
     if expected_size.is_some_and(|sz| sz > max_uncompressed) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "compressed blob exceeds maximum size"));
     }
-    let mut decoder = zstd::stream::read::Decoder::with_buffer(io::BufReader::new(TrackReadError::new(reader)))
+    // Room for a whole compressed block: zstd copies one that comes in pieces.
+    let from = io::BufReader::with_capacity(zstd::zstd_safe::DCtx::in_size(), TrackReadError::new(reader));
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(from)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("corrupt compressed blob: {e}")))?;
     decoder
         .window_log_max(MAX_LOCAL_ZSTD_WINDOW_LOG)
@@ -1636,15 +1638,20 @@ fn decompress_and_verify<R: Read>(
     let mut hasher = blake3::Hasher::new();
     let mut total: u64 = 0;
     loop {
-        let n = match decoder.read(buf) {
-            Ok(n) => n,
-            Err(e) => {
-                if let Some(io_err) = decoder.get_mut().get_mut().io_err.take() {
-                    return Err(io_err);
+        // The decoder returns after each block: hash and write a full buffer.
+        let mut n = 0;
+        while n < buf.len() {
+            match decoder.read(&mut buf[n..]) {
+                Ok(0) => break,
+                Ok(got) => n += got,
+                Err(e) => {
+                    if let Some(io_err) = decoder.get_mut().get_mut().io_err.take() {
+                        return Err(io_err);
+                    }
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("corrupt compressed blob: {e}")));
                 }
-                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("corrupt compressed blob: {e}")));
             }
-        };
+        }
         if n == 0 {
             break;
         }
