@@ -63,10 +63,13 @@ mod fuzz;
 mod hash;
 mod install;
 mod macro_scan;
-#[cfg(unix)]
+// (ELF and Mach-O compilers, ccache and Xcode are Unix's.)
+#[cfg_attr(windows, allow(dead_code))]
 mod native_cache;
-#[cfg(unix)]
+mod native_fs;
 mod native_objects;
+#[cfg(windows)]
+mod native_windows;
 mod noop_seal;
 mod pe_reach;
 mod power;
@@ -1035,9 +1038,8 @@ fn main() -> ExitCode {
     }
     let mut args = std::env::args_os();
     let argv0 = args.next();
-    #[cfg(unix)]
     if let Some(status) = argv0.as_deref().and_then(|name| native_cache::run(name, &mut args)) {
-        return ExitCode::from(status);
+        return child_exit_code(status);
     }
     let mut args = args.peekable();
     if let Some(rustdoc) = std::env::var_os("__FORGE_RUSTDOC")

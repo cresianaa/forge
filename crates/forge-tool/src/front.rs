@@ -4303,12 +4303,11 @@ fn compiled_anything(log: &str) -> bool {
     log.lines().any(|line| line.starts_with("miss\t") || line.starts_with("cc-miss\t"))
 }
 
-/// The stores `forge store gc --auto` collects: the build's, and (on Unix)
-/// the C/C++ object cache.
+/// The stores `forge store gc --auto` collects: the build's, and the C/C++
+/// object cache.
 fn auto_gc_roots(store_root: &Path) -> Vec<PathBuf> {
     vec![
         store_root.to_path_buf(),
-        #[cfg(unix)]
         crate::native_objects::default_root(),
     ]
 }
@@ -8301,12 +8300,6 @@ fn run_cargo_traced(
     let path = std::env::join_paths(std::env::split_paths(&path).chain(std::iter::once(bin.to_path_buf()))).unwrap_or(path);
     #[cfg(not(windows))]
     let path = std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path))).unwrap_or(path);
-    #[cfg(windows)]
-    let native_cache_root: Option<PathBuf> = {
-        cmd.env("PATH", path);
-        None
-    };
-    #[cfg(unix)]
     let native_cache_root = crate::native_cache::configure(&mut cmd, path, parsed.no_store);
     if let Some(lib) = bin.parent().map(|t| t.join("lib")) {
         let old = std::env::var("DYLD_FALLBACK_LIBRARY_PATH").ok().filter(|v| !v.is_empty());
@@ -10007,7 +10000,6 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 println!("                 {} copied (the filesystem cannot clone, or the store is on another volume)", human(st.hit_bytes_copied));
             }
             println!("                 {} of the store shares its blocks with the target dir that built it", human(st.put_bytes_cloned));
-            #[cfg(unix)]
             let native_legacy_bytes = {
                 let native = Store::new(&crate::native_objects::default_root()).status();
                 println!(
@@ -10016,8 +10008,6 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 );
                 native.legacy_bytes
             };
-            #[cfg(not(unix))]
-            let native_legacy_bytes = 0;
             let legacy_bytes = st.legacy_bytes + native_legacy_bytes;
             if legacy_bytes > 0 {
                 println!("legacy v1        {} left by an older Forge (`forge store gc` removes it)", human(legacy_bytes));
@@ -10122,7 +10112,6 @@ pub fn store_cmd(args: &[String]) -> i32 {
                     human(r.bytes_left)
                 );
             }
-            #[cfg(unix)]
             {
                 let native = crate::native_objects::default_root();
                 let r = match collect(&Store::new(&native)) {
@@ -10156,9 +10145,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
                     return 2;
                 }
             };
-            let stores = vec![("store", root.clone())];
-            #[cfg(unix)]
-            let stores = [stores, vec![("C/C++ objects", crate::native_objects::default_root())]].concat();
+            let stores = vec![("store", root.clone()), ("C/C++ objects", crate::native_objects::default_root())];
             let (mut problems, mut moved, mut gone, mut left) = (0, 0, 0, 0);
             for (what, root) in stores {
                 // A version dir that is a link (even a dangling one) is a problem

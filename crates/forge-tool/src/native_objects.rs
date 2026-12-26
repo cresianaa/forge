@@ -36,7 +36,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{ErrorKind, IsTerminal, Read, Write};
-use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -45,6 +45,7 @@ use std::time::{Instant, SystemTime};
 use base64::Engine as _;
 
 use crate::hash::{self, Hasher};
+use crate::native_fs::{self, Absent, NULL_DEVICE, SEPARATORS, Stat, Text};
 use crate::store::{self, Manifest, Output, Store};
 
 /// Set by the front-end: where the objects are.
@@ -286,10 +287,10 @@ fn target_prefix_maps_from(out_dir: Option<&Path>) -> Vec<String> {
         return Vec::new();
     }
     let mut found: Vec<String> = Vec::new();
-    for path in [Some(target.clone()), target.canonicalize().ok()].into_iter().flatten() {
+    for path in [Some(target.clone()), native_fs::canonical(&target)].into_iter().flatten() {
         if let Some(text) = path.to_str() {
-            let text = text.trim_end_matches('/');
-            if !text.is_empty() && !text.contains(['"', '\\', '=']) && !found.iter().any(|p| p == text) {
+            let text = text.trim_end_matches(SEPARATORS);
+            if !text.is_empty() && native_fs::replaceable(text) && !text.contains('=') && !found.iter().any(|p| p == text) {
                 found.push(text.to_string());
             }
         }
@@ -311,8 +312,8 @@ fn current_target_dir_from(out_dir: Option<&Path>) -> Option<String> {
     if !deep {
         return None;
     }
-    let text = target.to_str()?.trim_end_matches('/');
-    (!text.is_empty() && !text.contains(['"', '\\', '='])).then(|| text.to_string())
+    let text = target.to_str()?.trim_end_matches(SEPARATORS);
+    (!text.is_empty() && native_fs::replaceable(text) && !text.contains('=')).then(|| text.to_string())
 }
 
 fn current_target_dir() -> Option<String> {
@@ -358,10 +359,11 @@ fn normalize_target_bytes<'a>(bytes: &'a [u8], prefixes: &[(String, &str)]) -> O
             out = Cow::Owned(replace_bytes(&out, path.as_bytes(), TARGET_PLACEHOLDER.as_bytes()));
         }
     }
-    for (path, name) in prefixes {
-        if *name != TARGET_PLACEHOLDER && memchr::memmem::find(&out, path.as_bytes()).is_some() {
-            return None;
-        }
+    // The target directory can still be there in another spelling on
+    // Windows, and could not be put back as it was.
+    let text = Text::new(&out);
+    if prefixes.iter().any(|(path, name)| (cfg!(windows) || *name != TARGET_PLACEHOLDER) && text.names(path)) {
+        return None;
     }
     Some(out)
 }
@@ -387,9 +389,9 @@ fn prefixes(cwd: &Path, debug: bool, remaps: &[String]) -> Vec<(String, &'static
     }
     let mut add = |path: &Path, name| {
         let deep = path.components().filter(|c| matches!(c, Component::Normal(_))).count() >= 2;
-        for path in [Some(path.to_owned()), path.canonicalize().ok()].into_iter().flatten() {
+        for path in [Some(path.to_owned()), native_fs::canonical(path)].into_iter().flatten() {
             if let (true, Some(text)) = (deep, path.to_str())
-                && !text.contains(['"', '\\'])
+                && native_fs::replaceable(text)
             {
                 found.push((text.to_string(), name));
             }
@@ -408,6 +410,30 @@ fn prefixes(cwd: &Path, debug: bool, remaps: &[String]) -> Vec<(String, &'static
     found.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.0.cmp(&b.0)));
     found.dedup_by(|a, b| a.0 == b.0);
     found
+}
+
+/// The working and the target directory, if one of them cannot be replaced
+/// by a placeholder on Windows: it has a blank or a letter that is written
+/// in more than one way, or is so short that other paths contain it. Every
+/// key then holds both, and nothing is shared with another directory.
+fn fixed_place(cwd: &Path) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let target = std::env::var_os("OUT_DIR").map(PathBuf::from);
+    let target = target.map(|dir| crate::wrapper::find_target_dir(&dir).unwrap_or(dir)).unwrap_or_default();
+    fixed_place_of(cwd, &target)
+}
+
+fn fixed_place_of(cwd: &Path, target: &Path) -> Option<String> {
+    let replaceable = |dir: &Path| {
+        dir.is_absolute()
+            && dir.components().filter(|c| matches!(c, Component::Normal(_))).count() >= 2
+            && dir.to_str().is_some_and(native_fs::replaceable)
+    };
+    let all = [Some(cwd.to_owned()), native_fs::canonical(cwd), Some(target.to_owned()), native_fs::canonical(target)];
+    let fixed = all.into_iter().flatten().any(|dir| !dir.as_os_str().is_empty() && !replaceable(&dir));
+    fixed.then(|| format!("{}\n{}", cwd.display(), target.display()))
 }
 
 fn shared<'a>(text: &'a str, prefixes: &[(String, &'static str)]) -> Cow<'a, str> {
@@ -468,10 +494,9 @@ fn names_the_clock(text: &[u8]) -> bool {
 }
 
 /// Tells a file from the one that takes its name, or its contents, later.
-fn written(file: &Path) -> Option<(u64, u64, i64, i64)> {
-    use std::os::unix::fs::MetadataExt;
-    let md = fs::symlink_metadata(file).ok()?;
-    Some((md.dev(), md.ino(), md.mtime(), md.mtime_nsec()))
+fn written(file: &Path) -> Option<(u64, u128, i64, i64)> {
+    let id = native_fs::lstat(file).ok()?.id?;
+    Some((id.dev, id.ino, id.mtime, id.mtime_nsec))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -595,7 +620,7 @@ fn key_inner(c: &Compile, text: &[u8], env: &KeyEnv<'_>, check_clock: bool) -> O
         h_exact.field(cwd.as_os_str().as_encoded_bytes());
         // Compilers take PWD for the name of the working directory when it
         // is one. Cargo leaves there the directory it was started in.
-        let pwd = std::env::var_os("PWD").filter(|pwd| Path::new(pwd).canonicalize().ok() == cwd.canonicalize().ok());
+        let pwd = pwd_for(cwd);
         if let Some(pwd) = &pwd {
             let pwd_text = pwd.to_string_lossy();
             if is_remapped(&pwd_text, remaps) {
@@ -700,6 +725,16 @@ fn key_inner(c: &Compile, text: &[u8], env: &KeyEnv<'_>, check_clock: bool) -> O
     Some(Key { shared: h_shared.hex(), exact: h_exact.hex(), files, file_records, preprocess_sha, moved })
 }
 
+/// The `PWD` a compiler can take for the name of the working directory. On
+/// Windows gcc cannot tell two directories of a drive apart, and takes any
+/// that starts with a slash.
+fn pwd_for(cwd: &Path) -> Option<OsString> {
+    std::env::var_os("PWD").filter(|pwd| {
+        (cfg!(windows) && pwd.as_encoded_bytes().starts_with(b"/"))
+            || Path::new(pwd).canonicalize().ok() == cwd.canonicalize().ok()
+    })
+}
+
 /// Builds the `-E` argument list, appending `-Wdate-time` with
 /// `-Wno-error=date-time` and `-fdiagnostics-show-option` when supported so
 /// macro-pasted `__TIME__`, `__DATE__`, and `__TIMESTAMP__` are detected on
@@ -794,14 +829,21 @@ fn inputs_unchanged(
 /// aliases.
 fn real_compiler(driver: &OsStr) -> Option<PathBuf> {
     let own = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+    // An alias is a hard link on Windows, a path of its own.
+    #[cfg(windows)]
+    let own_id = own.as_deref().and_then(store::FileIdentity::from_path);
+    #[cfg(windows)]
+    let other = |file: &Path| own_id.is_none_or(|own| store::FileIdentity::from_path(file).is_some_and(|id| !id.same_file(&own)));
+    #[cfg(not(windows))]
+    let other = |_: &Path| true;
     std::env::split_paths(&std::env::var_os("PATH")?)
         .filter(|dir| dir.parent().and_then(Path::file_name) != Some(OsStr::new(crate::native_cache::WRAPPER_DIR)))
         .filter_map(|dir| crate::native_cache::find(&[dir], driver))
-        .find(|file| own.is_none() || file.canonicalize().ok() != own)
+        .find(|file| (own.is_none() || file.canonicalize().ok() != own) && other(file))
 }
 
 /// Stands in for the compiler `driver` of a build script.
-pub(super) fn run(driver: &OsStr, args: &[OsString]) -> u8 {
+pub(super) fn run(driver: &OsStr, args: &[OsString]) -> i32 {
     let Some(compiler) = real_compiler(driver) else {
         eprintln!("forge: {}: compiler not found", driver.display());
         return 127;
@@ -809,15 +851,27 @@ pub(super) fn run(driver: &OsStr, args: &[OsString]) -> u8 {
     if let Some(status) = cached(&compiler, driver, args) {
         return status;
     }
-    let error = Command::new(&compiler).args(args).exec();
+    let mut cmd = Command::new(&compiler);
+    native_fs::pass_on(&mut cmd, args);
+    #[cfg(unix)]
+    let error = cmd.exec();
+    #[cfg(not(unix))]
+    let error = match crate::child::status(&mut cmd) {
+        Ok(status) => return status.code().unwrap_or(1),
+        Err(error) => error,
+    };
     eprintln!("forge: cannot run {}: {error}", compiler.display());
     127
 }
 
 /// `None`: nothing was done, the compiler is to be run with these arguments.
-fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
+fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<i32> {
     let root = PathBuf::from(std::env::var_os(STORE).filter(|v| !v.is_empty())?);
     let started = SystemTime::now();
+    #[cfg(windows)]
+    let read = crate::native_windows::read_arguments(args, || compiler_info(compiler).map(|info| info.gnu))?;
+    #[cfg(windows)]
+    let args = &read.args[..];
     let c = parse(args)?;
     // Colors and the width of a terminal are the compiler's business.
     if std::io::stderr().is_terminal() || OPAQUE_ENV.iter().any(|v| std::env::var_os(v).is_some()) {
@@ -829,10 +883,18 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
     if !output.parent()?.is_dir() || fs::symlink_metadata(&output).is_ok_and(|md| !md.is_file()) {
         return None;
     }
+    let named = [Some(Path::new(&c.source)), Some(&c.output), c.dep.as_ref().map(|dep| dep.file.as_path())];
+    if !named.into_iter().flatten().all(native_fs::names_a_file) {
+        return None;
+    }
     if !c.plain_asm && c.options.iter().any(|o| names_the_clock(o.as_bytes())) {
         return None;
     }
     let info = compiler_info(compiler)?;
+    let identity = match fixed_place(&cwd) {
+        Some(place) => Cow::Owned(format!("{}\n{place}", info.identity)),
+        None => Cow::Borrowed(info.identity.as_str()),
+    };
     let remaps = if info.file_prefix_map && !has_prefix_map_arg(args) && !has_coverage_or_profile_arg(args) {
         current_target_prefix_maps()
     } else {
@@ -843,9 +905,11 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
     let driver_str = driver.to_str()?;
     let store = Store::new(&root).without_exdev_note();
 
-    // Direct mode: avoid spawning `<compiler> -E` on repeated cache hits.
-    let direct_keys = if !c.plain_asm {
-        compute_direct_keys(&c, &info.identity, driver_str, &prefixes, &remaps, &cwd)
+    // Direct mode: avoid spawning `<compiler> -E` on repeated cache hits. On
+    // Windows clang looks for the headers of Visual Studio, the SDK and gcc
+    // in ways that no key has, so there it is asked each time.
+    let direct_keys = if !c.plain_asm && (info.gnu || cfg!(not(windows))) {
+        compute_direct_keys(&c, &identity, driver_str, &prefixes, &remaps, &cwd)
     } else {
         None
     };
@@ -877,7 +941,7 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
         }
         out.stdout
     };
-    let env = KeyEnv { identity: &info.identity, driver: driver_str, prefixes: &prefixes, remaps: &remaps, cwd: &cwd };
+    let env = KeyEnv { identity: &identity, driver: driver_str, prefixes: &prefixes, remaps: &remaps, cwd: &cwd };
     let key = key_inner(&c, &text, &env, !c.plain_asm)?;
     drop(text);
     for (k, is_shared) in [(&key.shared, true), (&key.exact, false)] {
@@ -912,17 +976,23 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
     let before = written(&output);
     let clock = Instant::now();
     let mut cmd = Command::new(compiler);
-    cmd.args(&remap_flags).args(args).stdin(Stdio::inherit());
+    cmd.args(&remap_flags).stdin(Stdio::inherit());
+    native_fs::pass_on(&mut cmd, args);
     let out = crate::child::output(&mut cmd).ok()?;
     let _ = std::io::stdout().write_all(&out.stdout);
     let _ = std::io::stderr().write_all(&out.stderr);
     log("cc-miss", &c.source, started);
     if !out.status.success() {
-        use std::os::unix::process::ExitStatusExt;
-        return Some(out.status.code().unwrap_or_else(|| 128 + out.status.signal().unwrap_or(1)) as u8);
+        #[cfg(unix)]
+        let killed = 128 + std::os::unix::process::ExitStatusExt::signal(&out.status).unwrap_or(1);
+        #[cfg(not(unix))]
+        let killed = 1;
+        return Some(out.status.code().unwrap_or(killed));
     }
     // The compiler read the files again after they were preprocessed.
     let unchanged = inputs_unchanged(compiler, &remap_flags, &c, &key, started);
+    #[cfg(windows)]
+    let unchanged = unchanged && read.unchanged();
     // An object that was there already is not this compilation's.
     let new = written(&output).is_some_and(|now| Some(now) != before);
     if out.stdout.is_empty() && unchanged && new
@@ -982,9 +1052,10 @@ fn save<'a>(
     let object = fs::read(output).ok()?;
     // Debug information can hold a path in two parts, cut anywhere.
     let described = key.moved.iter().any(|name| memchr::memmem::find(&object, name.as_encoded_bytes()).is_some());
-    let object_local = described || prefixes.iter().any(|(path, _)| {
-        memchr::memmem::find(&object, path.as_bytes()).is_some()
-    });
+    let object_local = described || {
+        let text = Text::new(&object);
+        prefixes.iter().any(|(path, _)| text.names(path))
+    };
     let (stored_key, stored_stderr, is_shared) = if object_local {
         (key.exact.as_str(), Cow::Borrowed(stderr), false)
     } else if let Some(norm_stderr) = normalize_target_bytes(stderr, prefixes) {
@@ -1207,7 +1278,7 @@ fn compute_direct_keys(
             h_shared.field(cwd.as_os_str().as_encoded_bytes());
         }
         h_exact.field(cwd.as_os_str().as_encoded_bytes());
-        let pwd = std::env::var_os("PWD").filter(|pwd| Path::new(pwd).canonicalize().ok() == cwd.canonicalize().ok());
+        let pwd = pwd_for(cwd);
         if let Some(pwd) = &pwd {
             let pwd_text = pwd.to_string_lossy();
             if is_remapped(&pwd_text, remaps) {
@@ -1462,21 +1533,14 @@ fn serialize_direct_manifest(entries: &[DirectEntry]) -> String {
     out
 }
 
-fn path_is_absent(path: &Path) -> bool {
-    matches!(
-        fs::symlink_metadata(path),
-        Err(ref e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::NotADirectory
-    )
-}
-
-fn has_precompiled_sibling(path: &Path) -> bool {
+fn has_precompiled_sibling(path: &Path, absent: &Absent) -> bool {
     let Some(s) = path.to_str() else { return true };
     let mut buf = String::with_capacity(s.len() + 4);
     buf.push_str(s);
     for ext in [".gch", ".pch"] {
         buf.truncate(s.len());
         buf.push_str(ext);
-        if !path_is_absent(Path::new(&buf)) {
+        if !absent.is_absent(Path::new(&buf)) {
             return true;
         }
     }
@@ -1527,10 +1591,10 @@ fn verify_direct_entry(
         (None, None) => None,
         _ => return None,
     };
-    let mut group_to_inode: HashMap<u32, (u64, u64)> = HashMap::new();
-    let mut inode_to_group: HashMap<(u64, u64), u32> = HashMap::new();
-    let mut system_inodes: HashSet<(u64, u64)> = HashSet::new();
-    let mut user_inodes: Vec<(u64, u64)> = Vec::new();
+    let mut group_to_inode: HashMap<u32, (u64, u128)> = HashMap::new();
+    let mut inode_to_group: HashMap<(u64, u128), u32> = HashMap::new();
+    let mut system_inodes: HashSet<(u64, u128)> = HashSet::new();
+    let mut user_inodes: Vec<(u64, u128)> = Vec::new();
     for sdir in &entry.search_dirs {
         let resolved = resolve_path(&sdir.path)?;
         let actual = validate_search_dir(&resolved)?;
@@ -1562,21 +1626,22 @@ fn verify_direct_entry(
     if user_inodes.iter().any(|ino| system_inodes.contains(ino)) {
         return None;
     }
+    let absent = Absent::default();
     for p in &entry.absent {
         let resolved = resolve_path(p)?;
-        if !path_is_absent(&resolved) || has_precompiled_sibling(&resolved) {
+        if !absent.is_absent(&resolved) || has_precompiled_sibling(&resolved, &absent) {
             return None;
         }
     }
     for p in &entry.present {
         let resolved = resolve_path(p)?;
-        if !fs::metadata(&resolved).is_ok_and(|md| md.is_file()) || has_precompiled_sibling(&resolved) {
+        if !fs::metadata(&resolved).is_ok_and(|md| md.is_file()) || has_precompiled_sibling(&resolved, &absent) {
             return None;
         }
     }
     for inc in &entry.included {
         let resolved = resolve_path(&inc.path)?;
-        let lmd = fs::symlink_metadata(&resolved).ok()?;
+        let Stat { md: lmd, id: actual_id } = native_fs::lstat(&resolved).ok()?;
         if lmd.file_type().is_symlink() != inc.is_symlink {
             return None;
         }
@@ -1595,12 +1660,12 @@ fn verify_direct_entry(
             }
             continue;
         }
-        if has_precompiled_sibling(&resolved) {
+        if has_precompiled_sibling(&resolved, &absent) {
             return None;
         }
         if !inc.is_symlink
             && let Some(expected_id) = inc.settled_id
-            && let Some(actual_id) = store::FileIdentity::from_metadata(&lmd)
+            && let Some(actual_id) = actual_id
             && actual_id == expected_id
             && actual_id.settled(started)
         {
@@ -2777,7 +2842,9 @@ fn system_include_dirs(compiler: &Path, info: &CompilerInfo, c: &Compile, driver
     }
     let mut cmd = Command::new(compiler);
     cmd.args(&query_flags)
-        .args(["-E", "-v", "/dev/null", "-o", "/dev/null"])
+        .args(["-E", "-v", NULL_DEVICE])
+        // (gcc on Windows refuses to read and write the same device.)
+        .args(if cfg!(windows) { &[][..] } else { &["-o", NULL_DEVICE] })
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::null());
@@ -2871,7 +2938,7 @@ fn parse_system_dirs_memo(text: &str) -> Option<SystemSearchDirs> {
 struct RecordedSearchDir {
     kind: DirectSearchKind,
     path: PathBuf,
-    inode: Option<(u64, u64)>,
+    inode: Option<(u64, u128)>,
 }
 
 struct SearchDirs {
@@ -2890,7 +2957,7 @@ fn env_include_dirs(name: &str, cwd: &Path) -> Option<Vec<PathBuf>> {
     }
     let text = val.to_str()?;
     Some(
-        text.split(':')
+        text.split(native_fs::PATH_LIST_SEPARATOR)
             .map(|entry| if entry.is_empty() { cwd.to_path_buf() } else { cwd.join(entry) })
             .collect(),
     )
@@ -2899,16 +2966,16 @@ fn env_include_dirs(name: &str, cwd: &Path) -> Option<Vec<PathBuf>> {
 /// Validates a search directory path and returns its `(dev, ino)` if it
 /// currently exists as a directory. Rejects header maps (`.hmap`), non-directory
 /// files, and unexpected stat errors.
-fn validate_search_dir(dir: &Path) -> Option<Option<(u64, u64)>> {
+fn validate_search_dir(dir: &Path) -> Option<Option<(u64, u128)>> {
     if dir.extension() == Some(OsStr::new("hmap")) {
         return None;
     }
-    match fs::metadata(dir) {
-        Ok(md) => {
-            if !md.is_dir() {
+    match native_fs::stat(dir) {
+        Ok(found) => {
+            if !found.md.is_dir() {
                 return None;
             }
-            Some(Some((md.dev(), md.ino())))
+            Some(Some(found.inode()?))
         }
         Err(ref e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::NotADirectory => Some(None),
         Err(_) => None,
@@ -3004,7 +3071,7 @@ fn collect_search_dirs(
     // language include env, compiler default system dirs, `-idirafter`) and
     // record every search directory's state so direct hits can re-verify that
     // absent paths did not become header maps or symlinks aliasing system dirs.
-    let mut system_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let mut system_inodes: HashSet<(u64, u128)> = HashSet::new();
     let mut recorded_dirs: Vec<RecordedSearchDir> = Vec::new();
     for dir in &sys.missing {
         if validate_search_dir(dir)?.is_some() {
@@ -3056,14 +3123,17 @@ enum SettledState {
     AfterStart,
 }
 
-fn metadata_settled_state(md: &fs::Metadata, started: SystemTime) -> SettledState {
-    if store::settled(md, started) {
-        return SettledState::Settled;
-    }
-    let Ok(secs) = u64::try_from(md.ctime()) else {
+fn settled_state(file: &Stat, started: SystemTime) -> SettledState {
+    let Some(id) = file.id else {
         return SettledState::AfterStart;
     };
-    let Ok(nsec) = u32::try_from(md.ctime_nsec()) else {
+    if id.settled(started) {
+        return SettledState::Settled;
+    }
+    let Ok(secs) = u64::try_from(id.ctime) else {
+        return SettledState::AfterStart;
+    };
+    let Ok(nsec) = u32::try_from(id.ctime_nsec) else {
         return SettledState::AfterStart;
     };
     let ctime = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nsec);
@@ -3076,12 +3146,12 @@ fn metadata_settled_state(md: &fs::Metadata, started: SystemTime) -> SettledStat
 
 /// Returns the nearest existing ancestor of `path` along with its followed
 /// metadata and symlink metadata.
-fn nearest_existing_parent(path: &Path) -> Option<(PathBuf, fs::Metadata, fs::Metadata)> {
+fn nearest_existing_parent(path: &Path) -> Option<(PathBuf, Stat, Stat)> {
     let mut cur = path.parent();
     while let Some(dir) = cur {
-        match fs::metadata(dir) {
+        match native_fs::stat(dir) {
             Ok(md) => {
-                let lmd = fs::symlink_metadata(dir).ok()?;
+                let lmd = native_fs::lstat(dir).ok()?;
                 return Some((dir.to_path_buf(), md, lmd));
             }
             Err(ref e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::NotADirectory => {
@@ -3120,15 +3190,16 @@ fn save_direct(
         return None;
     }
     let mut use_shared = object_shared;
-    let mut included_inodes: HashMap<(u64, u64), store::FileIdentity> = HashMap::with_capacity(key.file_records.len());
+    let absent = Absent::default();
+    let mut included_inodes: HashMap<(u64, u128), store::FileIdentity> = HashMap::with_capacity(key.file_records.len());
     let mut included_paths: HashSet<PathBuf> = HashSet::with_capacity(key.file_records.len());
     for rec in &key.file_records {
         let scan = rec.scan.as_ref()?;
         let id = rec.id?;
-        if rec.path != source_path && has_precompiled_sibling(&rec.path) {
+        if rec.path != source_path && has_precompiled_sibling(&rec.path, &absent) {
             return None;
         }
-        included_inodes.insert((id.dev, id.ino as u64), id);
+        included_inodes.insert((id.dev, id.ino), id);
         included_paths.insert(rec.path.clone());
         if scan.uses_file_macro && use_shared {
             let path_str = rec.path.to_str()?;
@@ -3142,23 +3213,23 @@ fn save_direct(
     // their ctime updated after `started`; when an absent/present candidate
     // shares one of those directories, we require a post-walk `-E` + identity
     // re-check instead of rejecting outright.
-    let mut output_dir_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let mut output_dir_inodes: HashSet<(u64, u128)> = HashSet::new();
     if let Some(dir) = output.parent()
-        && let Ok(md) = fs::metadata(dir)
+        && let Ok(dir) = native_fs::stat(dir)
     {
-        output_dir_inodes.insert((md.dev(), md.ino()));
+        output_dir_inodes.extend(dir.inode());
     }
     if let Some(dep) = &c.dep
         && let Some(dir) = cwd.join(&dep.file).parent()
-        && let Ok(md) = fs::metadata(dir)
+        && let Ok(dir) = native_fs::stat(dir)
     {
-        output_dir_inodes.insert((md.dev(), md.ino()));
+        output_dir_inodes.extend(dir.inode());
     }
 
     let search = collect_search_dirs(compiler, info, c, driver, cwd)?;
-    let mut accounted: HashSet<(u64, u64)> = HashSet::with_capacity(included_inodes.len());
+    let mut accounted: HashSet<(u64, u128)> = HashSet::with_capacity(included_inodes.len());
     let src_id = source_rec.id?;
-    accounted.insert((src_id.dev, src_id.ino as u64));
+    accounted.insert((src_id.dev, src_id.ino));
 
     let mut absent_raw: BTreeSet<PathBuf> = BTreeSet::new();
     let mut present_raw: BTreeSet<PathBuf> = BTreeSet::new();
@@ -3168,16 +3239,16 @@ fn save_direct(
     let mut seen_angle: HashSet<(bool, String)> = HashSet::new();
     let mut seen_quote: HashSet<(PathBuf, bool, String)> = HashSet::new();
 
-    let parent_needs_recheck = |parent_md: &fs::Metadata, parent_lmd: &fs::Metadata| -> Option<bool> {
-        let st_md = metadata_settled_state(parent_md, started);
-        let st_lmd = metadata_settled_state(parent_lmd, started);
+    let parent_needs_recheck = |parent_md: &Stat, parent_lmd: &Stat| -> Option<bool> {
+        let st_md = settled_state(parent_md, started);
+        let st_lmd = settled_state(parent_lmd, started);
         if st_md == SettledState::Settled && st_lmd == SettledState::Settled {
             return Some(false);
         }
-        if st_lmd == SettledState::AfterStart && parent_lmd.file_type().is_symlink() {
+        if st_lmd == SettledState::AfterStart && parent_lmd.md.file_type().is_symlink() {
             return None;
         }
-        if st_md == SettledState::AfterStart && !output_dir_inodes.contains(&(parent_md.dev(), parent_md.ino())) {
+        if st_md == SettledState::AfterStart && !parent_md.inode().is_some_and(|dir| output_dir_inodes.contains(&dir)) {
             return None;
         }
         Some(true)
@@ -3185,51 +3256,51 @@ fn save_direct(
 
     let mut walk_candidates = |candidates: &[PathBuf], scan_all: bool| -> Option<()> {
         for cand in candidates {
-            match fs::symlink_metadata(cand) {
+            match absent.lstat(cand) {
                 Err(ref e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::NotADirectory => {
-                    if has_precompiled_sibling(cand) {
+                    if has_precompiled_sibling(cand, &absent) {
                         return None;
                     }
                     let (parent_path, parent_md, parent_lmd) = nearest_existing_parent(cand)?;
                     if parent_needs_recheck(&parent_md, &parent_lmd)? {
-                        unsettled_parents.insert(parent_path, store::FileIdentity::from_metadata(&parent_md)?);
+                        unsettled_parents.insert(parent_path, parent_md.id?);
                         unsettled_absent.insert(cand.clone());
                     }
                     absent_raw.insert(cand.clone());
                 }
                 Err(_) => return None,
                 Ok(lmd) => {
-                    let md = fs::metadata(cand).ok()?;
-                    if !md.is_file() || has_precompiled_sibling(cand) {
+                    let md = native_fs::stat(cand).ok()?;
+                    if !md.md.is_file() || has_precompiled_sibling(cand, &absent) {
                         return None;
                     }
-                    let inode = (md.dev(), md.ino());
+                    let inode = md.inode()?;
                     if let Some(&expected_id) = included_inodes.get(&inode) {
-                        if store::FileIdentity::from_metadata(&md) != Some(expected_id) {
+                        if md.id != Some(expected_id) {
                             return None;
                         }
-                        if lmd.file_type().is_symlink() && !included_paths.contains(cand) {
-                            let st_lmd = metadata_settled_state(&lmd, started);
+                        if lmd.md.file_type().is_symlink() && !included_paths.contains(cand) {
+                            let st_lmd = settled_state(&lmd, started);
                             if st_lmd == SettledState::AfterStart {
                                 return None;
                             }
                             let (parent_path, parent_md, parent_lmd) = nearest_existing_parent(cand)?;
                             if st_lmd == SettledState::MarginBeforeStart || parent_needs_recheck(&parent_md, &parent_lmd)? {
-                                unsettled_parents.insert(parent_path, store::FileIdentity::from_metadata(&parent_md)?);
+                                unsettled_parents.insert(parent_path, parent_md.id?);
                             }
                         }
                         accounted.insert(inode);
                     } else {
-                        let st_md = metadata_settled_state(&md, started);
-                        let st_lmd = metadata_settled_state(&lmd, started);
+                        let st_md = settled_state(&md, started);
+                        let st_lmd = settled_state(&lmd, started);
                         if st_md == SettledState::AfterStart || st_lmd == SettledState::AfterStart {
                             return None;
                         }
                         let (parent_path, parent_md, parent_lmd) = nearest_existing_parent(cand)?;
                         let parent_unsettled = parent_needs_recheck(&parent_md, &parent_lmd)?;
                         if st_md == SettledState::MarginBeforeStart || st_lmd == SettledState::MarginBeforeStart || parent_unsettled {
-                            unsettled_present.insert(cand.clone(), store::FileIdentity::from_metadata(&md)?);
-                            unsettled_parents.insert(parent_path, store::FileIdentity::from_metadata(&parent_md)?);
+                            unsettled_present.insert(cand.clone(), md.id?);
+                            unsettled_parents.insert(parent_path, parent_md.id?);
                         }
                         present_raw.insert(cand.clone());
                     }
@@ -3258,6 +3329,15 @@ fn save_direct(
             }
         }
     };
+
+    // `/x.h` and `C:x.h` depend on the current drive, and on the current
+    // directory of another.
+    if cfg!(windows)
+        && let mut names = key.file_records.iter().flat_map(|rec| rec.scan.iter().flat_map(|scan| &scan.directives)).map(|dir| dir.name.as_str()).chain(search.forced_includes.iter().map(String::as_str))
+        && names.any(|name| !Path::new(name).is_absolute() && (name.starts_with(['/', '\\']) || name.contains(':')))
+    {
+        return None;
+    }
 
     let build_candidates = |base_dir: Option<&Path>, kind: &IncludeKind, name: &str| -> Vec<PathBuf> {
         if Path::new(name).is_absolute() {
@@ -3348,8 +3428,9 @@ fn save_direct(
         if !out.status.success() || hash::hex_of(&out.stdout) != key.preprocess_sha {
             return None;
         }
+        let absent = Absent::default();
         for cand in &unsettled_absent {
-            if !path_is_absent(cand) || has_precompiled_sibling(cand) {
+            if !absent.is_absent(cand) || has_precompiled_sibling(cand, &absent) {
                 return None;
             }
         }
@@ -3381,7 +3462,7 @@ fn save_direct(
         };
         let mut search_dirs = Vec::with_capacity(search.recorded_dirs.len());
         let mut seen_sdirs: HashSet<(DirectSearchKind, String)> = HashSet::with_capacity(search.recorded_dirs.len());
-        let mut group_by_inode: HashMap<(u64, u64), u32> = HashMap::new();
+        let mut group_by_inode: HashMap<(u64, u128), u32> = HashMap::new();
         for sdir in &search.recorded_dirs {
             let norm = normalize_direct_path(&sdir.path, prefixes, shared_mode)?;
             if !seen_sdirs.insert((sdir.kind, norm.clone())) {
@@ -3477,7 +3558,7 @@ fn log(kind: &str, source: &str, started: SystemTime) {
         crate::timings::record_native(&name, start, kind == "cc-hit");
     }
     let Some(session) = std::env::var_os("__FORGE_SESSION") else { return };
-    if let Ok(mut f) = fs::File::options().append(true).create(true).open(session) {
+    if let Ok(mut f) = fs::File::options().append(true).create(!cfg!(windows)).open(session) {
         let _ = f.write_all(format!("{kind}\t{name}\t0\t0\t\n").as_bytes());
     }
 }
@@ -3486,15 +3567,34 @@ struct CompilerInfo {
     identity: String,
     file_prefix_map: bool,
     date_time_warning: bool,
+    /// gcc, and not clang under its name.
+    gnu: bool,
 }
 
 fn supports_file_prefix_map(compiler: &Path) -> bool {
+    if cfg!(windows) {
+        return maps_windows_paths(compiler).unwrap_or(false);
+    }
     let mut cmd = Command::new(compiler);
-    cmd.args(["-ffile-prefix-map=/a/=/b/", "-E", "-x", "c", "/dev/null"])
+    cmd.args(["-ffile-prefix-map=/a/=/b/", "-E", "-x", "c", NULL_DEVICE])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     crate::child::status(&mut cmd).is_ok_and(|s| s.success())
+}
+
+/// Does the compiler replace `D:\a/` in `D:\a\x.h`? The target directory has
+/// backslashes, and the `/` at the end of the option stands for one.
+fn maps_windows_paths(compiler: &Path) -> Option<bool> {
+    let mut cmd = Command::new(compiler);
+    cmd.args([r"-ffile-prefix-map=D:\a/=/b/", "-E", "-x", "c", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = crate::child::spawn(&mut cmd).ok()?;
+    child.stdin.take()?.write_all(b"# 1 \"D:\\\\a\\\\x.h\"\n__FILE__\n").ok()?;
+    let out = child.wait_with_output().ok()?;
+    Some(out.status.success() && memchr::memmem::find(&out.stdout, b"\n\"/b/x.h\"").is_some())
 }
 
 fn supports_date_time_warning(compiler: &Path) -> bool {
@@ -3506,7 +3606,7 @@ fn supports_date_time_warning(compiler: &Path) -> bool {
         "-E",
         "-x",
         "c",
-        "/dev/null",
+        NULL_DEVICE,
     ])
     .stdin(Stdio::null())
     .stdout(Stdio::null());
@@ -3517,13 +3617,10 @@ fn supports_date_time_warning(compiler: &Path) -> bool {
 /// processes, and a build runs hundreds of compilations.
 fn compiler_info(compiler: &Path) -> Option<CompilerInfo> {
     let memo = std::env::var_os("__FORGE_SESSION").map(PathBuf::from).and_then(|session| {
-        use std::os::unix::fs::MetadataExt;
-        let md = fs::metadata(compiler).ok()?;
+        let id = store::FileIdentity::from_path(compiler)?;
         let mut h = Hasher::derive_key("forge store v2 native compiler memo");
         h.field(compiler.as_os_str().as_encoded_bytes());
-        for n in [md.dev(), md.ino(), md.size(), md.ctime() as u64, md.ctime_nsec() as u64] {
-            h.field(n.to_le_bytes());
-        }
+        native_fs::hash_identity(&mut h, &id);
         for name in crate::native_cache::TOOL_ENV.iter().flat_map(|names| names.iter()) {
             h.field(std::env::var_os(name).unwrap_or_default().as_encoded_bytes());
         }
@@ -3533,20 +3630,22 @@ fn compiler_info(compiler: &Path) -> Option<CompilerInfo> {
         h.field(std::env::var_os("DYLD_LIBRARY_PATH").unwrap_or_default().as_encoded_bytes());
         // `xcode-select --switch`
         h.field(fs::read_link("/var/db/xcode_select_link").unwrap_or_default().as_os_str().as_encoded_bytes());
-        Some(crate::wrapper::memo_dir(&session).join(format!("cc3-{}", h.hex())))
+        Some(crate::wrapper::memo_dir(&session).join(format!("cc4-{}", h.hex())))
     });
     if let Some(text) = memo.as_ref().and_then(|file| fs::read_to_string(file).ok()) {
         let mut lines = text.lines();
-        if let (Some(identity), Some(fpm), Some(dtw), None) =
-            (lines.next(), lines.next(), lines.next(), lines.next())
+        if let (Some(identity), Some(fpm), Some(dtw), Some(gnu), None) =
+            (lines.next(), lines.next(), lines.next(), lines.next(), lines.next())
             && identity.len() == 64
             && matches!(fpm, "0" | "1")
             && matches!(dtw, "0" | "1")
+            && matches!(gnu, "0" | "1")
         {
             return Some(CompilerInfo {
                 identity: identity.to_string(),
                 file_prefix_map: fpm == "1",
                 date_time_warning: dtw == "1",
+                gnu: gnu == "1",
             });
         }
     }
@@ -3561,7 +3660,13 @@ fn compiler_info(compiler: &Path) -> Option<CompilerInfo> {
         return None;
     }
     h.field(&out.stderr);
-    for line in String::from_utf8_lossy(&out.stderr).lines() {
+    let about = String::from_utf8_lossy(&out.stderr);
+    // Cygwin's and MSYS2's own compilers have Unix paths, and split a command
+    // line another way.
+    if cfg!(windows) && about.lines().any(|l| l.starts_with("Target: ") && ["cygwin", "msys"].iter().any(|name| l.contains(name))) {
+        return None;
+    }
+    for line in about.lines() {
         if let Some(file) = line.strip_prefix("Configuration file: ") {
             h.field(fs::read(file).ok()?);
         }
@@ -3578,16 +3683,17 @@ fn compiler_info(compiler: &Path) -> Option<CompilerInfo> {
             hash_compiler_helper(found, &mut h)?;
         }
     }
+    let gnu = about.lines().any(|line| line.starts_with("gcc version "));
     let identity = h.hex();
     let file_prefix_map = supports_file_prefix_map(compiler);
     let date_time_warning = supports_date_time_warning(compiler);
     if let Some(file) = memo {
         let _ = crate::wrapper::write_artifact_record(
             &file,
-            &format!("{identity}\n{}\n{}\n", u8::from(file_prefix_map), u8::from(date_time_warning)),
+            &format!("{identity}\n{}\n{}\n{}\n", u8::from(file_prefix_map), u8::from(date_time_warning), u8::from(gnu)),
         );
     }
-    Some(CompilerInfo { identity, file_prefix_map, date_time_warning })
+    Some(CompilerInfo { identity, file_prefix_map, date_time_warning, gnu })
 }
 
 fn hash_compiler_helper(found: Option<PathBuf>, hash: &mut Hasher) -> Option<()> {
@@ -3613,10 +3719,10 @@ fn hash_compiler_helper(found: Option<PathBuf>, hash: &mut Hasher) -> Option<()>
         Err(_) => {
             // Preserve tolerance for execute-only / unreadable helper binaries
             // (such as `as`) instead of disabling the native cache.
-            if let Ok(md) = fs::metadata(&resolved) {
+            if let Some(id) = store::FileIdentity::from_path(&resolved) {
                 hash.field("unreadable");
                 hash.field(resolved.as_os_str().as_encoded_bytes());
-                crate::native_cache::hash_metadata(hash, &md);
+                native_fs::hash_identity(hash, &id);
             } else {
                 hash.field("absent");
             }
@@ -3723,9 +3829,9 @@ mod tests {
         fs::write(target.join("CACHEDIR.TAG"), "").unwrap();
 
         let maps = target_prefix_maps_from(Some(&out));
-        let ws_canon = ws.canonicalize().unwrap().to_str().unwrap().to_string();
-        let target_canon = target.canonicalize().unwrap().to_str().unwrap().to_string();
-        let sibling_canon = sibling.canonicalize().unwrap().to_str().unwrap().to_string();
+        let ws_canon = native_fs::canonical(&ws).unwrap().to_str().unwrap().to_string();
+        let target_canon = native_fs::canonical(&target).unwrap().to_str().unwrap().to_string();
+        let sibling_canon = native_fs::canonical(&sibling).unwrap().to_str().unwrap().to_string();
         assert!(maps.contains(&target_canon), "{maps:?}");
         assert!(!maps.contains(&ws_canon), "workspace root must not be remapped: {maps:?}");
 
@@ -3765,7 +3871,8 @@ mod tests {
 
         let make = |flags: &str, hdr: &Path| {
             let c = parsed(&format!("{flags} -c -o out.o clean.c")).unwrap();
-            let text = format!("# 1 \"{}\"\nint f(void) {{ return 1; }}\n", hdr.display());
+            let hdr = hdr.display().to_string().replace('\\', "\\\\");
+            let text = format!("# 1 \"{hdr}\"\nint f(void) {{ return 1; }}\n");
             (c, text)
         };
 
@@ -4280,6 +4387,14 @@ _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\""
         }
     }
 
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        // A junction needs no privilege.
+        #[cfg(windows)]
+        assert!(Command::new("cmd").args(["/c", "mklink", "/J"]).args([link, target]).stdout(Stdio::null()).status().unwrap().success());
+    }
+
     #[test]
     fn direct_search_dir_group_bijection_allows_cross_mount_and_rejects_aliasing() {
         let dir = crate::store::test_dir("direct-sdir-bijection");
@@ -4293,7 +4408,7 @@ _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\""
         fs::create_dir_all(&d1).unwrap();
         fs::create_dir_all(&d2).unwrap();
         fs::create_dir_all(&d3).unwrap();
-        std::os::unix::fs::symlink(&d1, &alias).unwrap();
+        link_dir(&d1, &alias);
 
         let c = parsed("-c -o a.o a.c").unwrap();
         let make_entry = |search_dirs: Vec<DirectSearchDir>| DirectEntry {
@@ -4336,7 +4451,7 @@ _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\""
             DirectSearchDir { kind: DirectSearchKind::System, path: alias.to_str().unwrap().into(), state: DirectSearchState::Dir { group: 0 } },
         ]);
         assert!(verify(&aliased));
-        fs::remove_file(&alias).unwrap();
+        fs::remove_file(&alias).or_else(|_| fs::remove_dir(&alias)).unwrap();
         fs::create_dir_all(&alias).unwrap();
         assert!(!verify(&aliased), "un-aliasing a shared equivalence group must invalidate");
 
@@ -4347,7 +4462,7 @@ _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\""
         ]);
         assert!(verify(&two_user));
         fs::remove_dir(&d3).unwrap();
-        std::os::unix::fs::symlink(&d1, &d3).unwrap();
+        link_dir(&d1, &d3);
         assert!(!verify(&two_user), "distinct user dirs becoming aliased must invalidate");
 
         // Corrupt manifest assigning the same group to User and System must still be rejected.
@@ -4435,6 +4550,7 @@ _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\""
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn compiler_helper_hash_tolerates_unreadable_execute_only_binary() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};

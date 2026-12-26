@@ -49,10 +49,7 @@ impl fmt::Display for Check {
 /// The first `name` on PATH that can be run.
 fn on_path(name: &str) -> Option<PathBuf> {
     let dirs: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH")?).collect();
-    #[cfg(unix)]
-    return crate::native_cache::find(&dirs, name.as_ref());
-    #[cfg(not(unix))]
-    dirs.iter().map(|d| d.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))).find(|p| p.is_file())
+    crate::native_cache::find(&dirs, name.as_ref())
 }
 
 fn path_hint(dir: &Path) -> String {
@@ -113,12 +110,6 @@ pub fn forge_on_path() -> Option<Check> {
 
 /// ccache, for the C and C++ of build scripts, or the built-in cache that
 /// takes its place (see `native_cache.rs`).
-#[cfg(not(unix))]
-pub fn ccache() -> Option<Check> {
-    None
-}
-
-#[cfg(unix)]
 pub fn ccache() -> Option<Check> {
     const WHAT: &str = "ccache";
     let built_in = |why: &str| Check::new(Level::Pass, WHAT, format!("{why}: C and C++ objects are cached in {}", crate::native_objects::default_root().display()));
@@ -128,7 +119,9 @@ pub fn ccache() -> Option<Check> {
     } else if setting.as_deref() == Some(std::ffi::OsStr::new("1")) {
         built_in("not used (FORGE_NATIVE_CACHE=1)")
     } else if let Some(found) = on_path("ccache") {
-        Check::new(Level::Pass, WHAT, found.display().to_string())
+        // On Unix, Forge has it run for every compiler name.
+        let how = if cfg!(windows) { ": C and C++ objects are left to it (FORGE_NATIVE_CACHE=1 caches them here)" } else { "" };
+        Check::new(Level::Pass, WHAT, format!("{}{how}", found.display()))
     } else {
         built_in("not on PATH")
     })

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -12,7 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use crate::native_objects;
+use crate::native_fs::hash_identity;
 use crate::hash::Hasher;
+use crate::store::FileIdentity;
 
 const DRIVERS: &[&str] = &["cc", "c++", "clang", "clang++", "gcc", "g++"];
 const CHECK: &str = "forge-ccache-compiler-check";
@@ -25,6 +28,10 @@ pub(super) const TOOL_ENV: [&[&str]; 2] = [crate::wrapper::APPLE_TOOL_ENV, &["TO
 const XCODE_DEVELOPER: &str = "__FORGE_NATIVE_DEVELOPER_DIR";
 const XCODE_SDK: &str = "__FORGE_NATIVE_SDKROOT";
 
+#[cfg(windows)]
+pub(super) use crate::native_windows::find;
+
+#[cfg(unix)]
 pub(super) fn find(path: &[PathBuf], name: &OsStr) -> Option<PathBuf> {
     path.iter()
         .map(|dir| dir.join(name))
@@ -64,6 +71,9 @@ pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) -> Op
             return Some(root);
         }
     } else if enabled
+        // ccache takes a program's name from a symbolic link. On Windows it
+        // is left to those who set it up as the compiler.
+        && cfg!(unix)
         && let Some(cache) = cache
         && respects_path(&cache, &path)
         && let Some(wrappers) = make_wrappers(&dirs, &cache)
@@ -86,26 +96,12 @@ pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) -> Op
     None
 }
 
-pub(super) fn hash_metadata(hash: &mut Hasher, md: &fs::Metadata) {
-    for value in [
-        md.dev(),
-        md.ino(),
-        md.size(),
-        md.mtime() as u64,
-        md.mtime_nsec() as u64,
-        md.ctime() as u64,
-        md.ctime_nsec() as u64,
-    ] {
-        hash.field(value.to_le_bytes());
-    }
-}
-
 fn respects_path_cache_key(cache: &Path, path: &OsStr) -> Option<String> {
     let canon = cache.canonicalize().ok()?;
-    let md = fs::metadata(&canon).ok()?;
+    let id = FileIdentity::from_path(&canon)?;
     let mut hash = Hasher::derive_key("forge store v2 ccache respects path");
     hash.field(canon.as_os_str().as_encoded_bytes());
-    hash_metadata(&mut hash, &md);
+    hash_identity(&mut hash, &id);
     hash.field(path.as_encoded_bytes());
     let mut env_vars: Vec<(OsString, OsString)> = std::env::vars_os()
         .filter(|(k, _)| {
@@ -141,12 +137,12 @@ fn respects_path_cache_key(cache: &Path, path: &OsStr) -> Option<String> {
     }
     for cfg in config_paths {
         hash.field(cfg.as_os_str().as_encoded_bytes());
-        match fs::metadata(&cfg) {
-            Ok(md) => {
+        match FileIdentity::from_path(&cfg) {
+            Some(id) => {
                 hash.field("file");
-                hash_metadata(&mut hash, &md);
+                hash_identity(&mut hash, &id);
             }
-            Err(_) => hash.field("absent"),
+            None => hash.field("absent"),
         }
     }
     Some(hash.hex())
@@ -163,7 +159,7 @@ pub(super) fn binary_content_hash(path: &Path, file: &mut fs::File) -> Option<St
     binary_content_hash_in(path, file, &cache_dir, SystemTime::now())
 }
 
-fn binary_content_hash_in(
+pub(super) fn binary_content_hash_in(
     path: &Path,
     file: &mut fs::File,
     cache_dir: &Path,
@@ -175,11 +171,11 @@ fn binary_content_hash_in(
     if !md.is_file() {
         return None;
     }
-    let before = crate::store::FileIdentity::from_metadata(&md)?;
+    let before = FileIdentity::from_file(file)?;
     let settled = before.settled(started);
     let mut key_h = Hasher::derive_key("forge store v2 native binary hash memo");
     key_h.field(path.as_os_str().as_encoded_bytes());
-    hash_metadata(&mut key_h, &md);
+    hash_identity(&mut key_h, &before);
     let memo_key = key_h.hex();
     let cache_file = cache_dir.join(BINARY_HASH_CACHE_FILE);
     if settled
@@ -205,7 +201,7 @@ fn binary_content_hash_in(
         }
         hasher.update(&buf[..n]);
     }
-    let after = crate::store::FileIdentity::from_file(file)?;
+    let after = FileIdentity::from_file(file)?;
     if after != before {
         return None;
     }
@@ -850,8 +846,13 @@ fn toolchain_shared_lib_hashes_in(
     cache_dir: &Path,
     started: SystemTime,
 ) -> Option<Vec<(PathBuf, String)>> {
+    #[cfg(windows)]
+    if let dlls @ Some(_) = crate::native_windows::dll_hashes(root_binary, root_file, cache_dir, started) {
+        return dlls;
+    }
     let Some(root_deps) = parse_dynamic_deps(root_file) else {
-        return Some(Vec::new());
+        // Not to be mistaken for a program without DLLs.
+        return cfg!(not(windows)).then(Vec::new);
     };
     let Some(root_dir) = root_binary.parent() else {
         return Some(Vec::new());
@@ -1174,6 +1175,18 @@ fn make_wrappers(path: &[PathBuf], cache: &Path) -> Option<PathBuf> {
     if drivers.is_empty() {
         return None;
     }
+    #[cfg(windows)]
+    return crate::native_windows::alias_dir(
+        &std::path::absolute(crate::store::forge_home()).ok()?.join("cache").join(WRAPPER_DIR),
+        &executable,
+        &drivers,
+    );
+    #[cfg(unix)]
+    link_wrappers(&executable, cache, drivers)
+}
+
+#[cfg(unix)]
+fn link_wrappers(executable: &Path, cache: &Path, drivers: Vec<&'static str>) -> Option<PathBuf> {
     // Stable paths keep PATH lookups reproducible across runs. ccache can
     // recognize its own symlinks and skip them when explicitly invoked.
     let mut hash = Hasher::derive_key("forge store v2 native wrapper dir");
@@ -1195,7 +1208,7 @@ fn make_wrappers(path: &[PathBuf], cache: &Path) -> Option<PathBuf> {
     for (name, target) in drivers
         .into_iter()
         .map(|name| (name, cache))
-        .chain([(CHECK, executable.as_path())])
+        .chain([(CHECK, executable)])
     {
         if !ensure_alias(&dir.join(name), target, fresh) {
             return None;
@@ -1204,6 +1217,7 @@ fn make_wrappers(path: &[PathBuf], cache: &Path) -> Option<PathBuf> {
     Some(dir)
 }
 
+#[cfg(unix)]
 fn ensure_alias(link: &Path, target: &Path, fresh: bool) -> bool {
     let matches = || fs::read_link(link).is_ok_and(|p| p == target);
     // Warm directories normally need a single readlink. Another process
@@ -1214,10 +1228,9 @@ fn ensure_alias(link: &Path, target: &Path, fresh: bool) -> bool {
 /// Script-based launchers can dispatch to a compiler whose identity we
 /// cannot check. Keep them in charge.
 fn compiler_file(path: &Path) -> Option<fs::File> {
-    if matches!(
-        path.file_name()?.to_str()?,
-        "ccache" | "sccache" | "distcc" | "icecc" | "cachepot" | "buildcache" | "kache"
-    ) {
+    let name = path.file_name()?.to_str()?;
+    let name = if cfg!(windows) { name.strip_suffix(".exe").unwrap_or(name) } else { name };
+    if matches!(name, "ccache" | "sccache" | "distcc" | "icecc" | "cachepot" | "buildcache" | "kache") {
         return None;
     }
     let mut magic = [0; 2];
@@ -1338,12 +1351,14 @@ fn compiler_identity_in(compiler: &Path, cache_dir: &Path, started: SystemTime) 
 /// makes ccache run the compiler without using the cache, or in the place of
 /// a compiler. A build script can keep an alias's path (CMake does) and run
 /// it in another environment: it is always a compiler.
-pub(super) fn run(argv0: &OsStr, args: &mut impl Iterator<Item = OsString>) -> Option<u8> {
+pub(super) fn run(argv0: &OsStr, args: &mut impl Iterator<Item = OsString>) -> Option<i32> {
     let name = Path::new(argv0).file_name()?;
+    #[cfg(windows)]
+    let name = &*crate::native_windows::own_alias().or_else(|| crate::native_windows::driver_name(name))?;
     if DRIVERS.iter().any(|driver| name == *driver) {
         return Some(native_objects::run(name, &args.collect::<Vec<_>>()));
     }
-    if Path::new(argv0).file_name()? != CHECK || std::env::var_os(WRAPPERS).is_none() {
+    if name != CHECK || std::env::var_os(WRAPPERS).is_none() {
         return None;
     }
     let identity = args.next().and_then(|path| compiler_identity(Path::new(&path)));
@@ -1359,6 +1374,17 @@ pub(super) fn run(argv0: &OsStr, args: &mut impl Iterator<Item = OsString>) -> O
 mod tests {
     use super::*;
 
+    /// A compiler, as far as the cache can tell.
+    fn program(version: &str) -> Vec<u8> {
+        #[cfg(unix)]
+        let mut bytes = b"\x7fELF".to_vec();
+        #[cfg(windows)]
+        let mut bytes = crate::native_windows::tests::synthetic_pe(&[]);
+        bytes.extend_from_slice(version.as_bytes());
+        bytes
+    }
+
+    #[cfg(unix)]
     #[test]
     fn native_aliases_can_be_reused_and_never_replace_a_different_link() {
         let dir = crate::store::test_dir("native-alias");
@@ -1397,6 +1423,7 @@ mod tests {
         fs::remove_dir_all(sdk).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn respects_path_caches_and_invalidates_on_binary_change() {
         use std::os::unix::fs::PermissionsExt;
@@ -1444,21 +1471,21 @@ mod tests {
         let dir = crate::store::test_dir("compiler-identity-content");
         let bin = dir.join("fake-cc");
         let copy = dir.join("fake-cc.copy");
-        fs::write(&bin, b"\x7fELFfake-compiler-v1").unwrap();
-        let ino1 = fs::metadata(&bin).unwrap().ino();
+        let inode = || crate::native_fs::stat(&bin).unwrap().inode().unwrap();
+        fs::write(&bin, program("fake-compiler-v1")).unwrap();
+        let ino1 = inode();
         let id1 = compiler_identity(&bin).unwrap();
 
         // Replacing the file with identical bytes gives a fresh inode and
         // ctime (as happens across ephemeral container overlayfs mounts); the
         // portable compiler identity must remain identical.
-        fs::write(&copy, b"\x7fELFfake-compiler-v1").unwrap();
+        fs::write(&copy, program("fake-compiler-v1")).unwrap();
         fs::rename(&copy, &bin).unwrap();
-        let ino2 = fs::metadata(&bin).unwrap().ino();
-        assert_ne!(ino2, ino1);
+        assert_ne!(inode(), ino1);
         assert_eq!(compiler_identity(&bin).unwrap(), id1);
 
         // Changing even a single byte (same length) must invalidate the identity.
-        fs::write(&copy, b"\x7fELFfake-compiler-v2").unwrap();
+        fs::write(&copy, program("fake-compiler-v2")).unwrap();
         fs::rename(&copy, &bin).unwrap();
         assert_ne!(compiler_identity(&bin).unwrap(), id1);
 
@@ -1530,6 +1557,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     fn build_synthetic_elf64(needed: &[&str], runpath: Option<&str>) -> Vec<u8> {
         let mut strtab = vec![0u8];
         let mut push_str = |s: &str| -> u64 {
@@ -1601,6 +1629,7 @@ mod tests {
         img
     }
 
+    #[cfg(unix)]
     fn build_synthetic_macho64(dylibs: &[&str], rpaths: &[&str]) -> Vec<u8> {
         let mut cmds = Vec::new();
         let mut ncmds = 0u32;
@@ -1634,6 +1663,7 @@ mod tests {
         img
     }
 
+    #[cfg(unix)]
     #[test]
     fn compiler_identity_hashes_elf_toolchain_shared_libs_and_memoizes() {
         use std::time::Duration;
@@ -1684,6 +1714,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn compiler_identity_hashes_macho_toolchain_shared_libs() {
         use std::time::Duration;
