@@ -99,15 +99,15 @@ pub(crate) fn find_rmeta(rlib: &mut (impl Read + Seek), rmeta: &[u8]) -> io::Res
 impl Store {
     /// Whether a hit on the output `path` reads it from `<sha>.zst`, and the
     /// store keeps no raw copy of it: only where that copy would be one more
-    /// full file. Never for `.forge-lto`, which the plugin reads from
-    /// `v2/blobs` itself.
+    /// full file. Includes `.forge-lto` sidecars (the plugin reads `<sha>.zst`
+    /// from `v2/blobs` too).
     #[cfg(not(unix))]
-    pub(crate) fn keeps_compressed(&self, path: &Path) -> bool {
+    pub(crate) fn keeps_compressed(&self, _path: &Path) -> bool {
         #[cfg(windows)]
         let copies = matches!(*self.store_volume.get_or_init(|| block_clone::path_volume(&self.root)), Some((_, false)));
         #[cfg(not(windows))]
         let copies = false;
-        self.compress && copies && path.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("forge-lto"))
+        self.compress && copies
     }
 
     /// Nothing is cloned to or from a store that [`Store::keeps_compressed`],

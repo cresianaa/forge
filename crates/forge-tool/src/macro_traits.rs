@@ -17,6 +17,7 @@ use crate::{hash, macro_scan, store};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Raise it when the same bytes are judged in another way by anything that
 /// [`judge`] does not cover, such as another version of the disassembler.
@@ -47,17 +48,20 @@ impl Traits {
 
 /// Who judged: a digest of the code that does, so that a change to it leaves
 /// every older record behind.
-fn judge() -> String {
-    let mut h = hash::Hasher::derive_key("forge macro scan judgement v1");
-    h.field(JUDGEMENT);
-    for code in [include_bytes!("macro_scan.rs").as_slice(), include_bytes!("pe_reach.rs"), include_bytes!("macro_traits.rs")] {
-        h.field(code);
-    }
-    h.hex()[..16].to_owned()
+pub(crate) fn judge_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| {
+        let mut h = hash::Hasher::derive_key("forge macro scan judgement v1");
+        h.field(JUDGEMENT);
+        for code in [include_bytes!("macro_scan.rs").as_slice(), include_bytes!("pe_reach.rs"), include_bytes!("macro_traits.rs")] {
+            h.field(code);
+        }
+        h.hex()[..16].to_owned()
+    })
 }
 
 fn record(dir: &Path, sha: &str) -> Option<PathBuf> {
-    store::valid_blob_id(sha).then(|| dir.join(format!("{sha}-{}", judge())))
+    store::valid_blob_id(sha).then(|| dir.join(format!("{sha}-{}", judge_id())))
 }
 
 fn text(sha: &str, traits: Traits) -> String {

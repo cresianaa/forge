@@ -209,27 +209,20 @@ mod windows {
     }
 
     #[test]
-    fn small_incompressible_and_plugin_files_stay_raw() {
+    fn small_and_incompressible_files_stay_raw_while_forge_lto_compresses() {
         let Some(f) = Fixture::new("compact-raw") else { return };
-        for (name, bytes) in [("small", text(4095, 1)), ("noise", incompressible_bytes(100_000, 1)), ("libx.forge-lto", text(100_000, 2))] {
+        for (name, bytes) in [("small", text(4095, 1)), ("noise", incompressible_bytes(100_000, 1))] {
             let o = f.ingest(name, &bytes);
             assert_eq!(f.files(&o), (true, false), "{name}");
             assert_eq!(f.restore(&f.store, &o).unwrap(), bytes);
         }
-        // The plugin looks for the raw file: a hit on a sidecar that `gc`
-        // compressed puts it back, and so does storing it again.
-        let sidecar = Output { rel: "libx.forge-lto".into(), sha: hash::hex_of(&text(100_000, 2)), size: 100_000, exec: false };
-        let compress = || {
-            let raw = f.store.blob_path(&sidecar.sha);
-            fs::write(f.store.compressed_blob_path(&sidecar.sha), zstd::bulk::compress(&fs::read(&raw).unwrap(), 1).unwrap()).unwrap();
-            fs::remove_file(raw).unwrap();
-        };
-        compress();
-        assert_eq!(f.restore(&f.store, &sidecar).unwrap(), text(100_000, 2));
-        assert_eq!(f.files(&sidecar), (true, false));
-        compress();
-        f.ingest("libx.forge-lto", &text(100_000, 2));
-        assert_eq!(f.files(&sidecar), (true, false));
+        // `.forge-lto` sidecars now compress at ingest too because the plugin
+        // reads `<sha>.zst` from `v2/blobs`.
+        let sidecar_bytes = text(100_000, 2);
+        let sidecar = f.ingest("libx.forge-lto", &sidecar_bytes);
+        assert_eq!(f.files(&sidecar), (false, true));
+        assert_eq!(f.restore(&f.store, &sidecar).unwrap(), sidecar_bytes);
+        assert_eq!(f.files(&sidecar), (false, true));
         f.assert_nothing_staged();
     }
 

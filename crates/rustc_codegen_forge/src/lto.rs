@@ -2791,11 +2791,79 @@ pub(crate) fn complete_object(bytes: &[u8]) -> bool {
     }
 }
 
+/// Envelope magic for zstd-compressed cached objects and records in `v2/lto/`.
+/// Layout: `[8B magic][zstd-1 stream of payload][32B BLAKE3(payload)]`.
+pub(crate) const ZSTD_OBJECT_MAGIC: &[u8; 8] = b"FORGEZ01";
+pub(crate) const ZSTD_OBJECT_LEVEL: i32 = 1;
+pub(crate) const ZSTD_WINDOW_LOG_MAX: u32 = 25;
+pub(crate) const MIN_ZSTD_BYTES: usize = 16 << 10;
+const MAX_OBJECT_BYTES: u64 = 1 << 30;
+
+/// Decodes a `ZSTD_OBJECT_MAGIC` payload from `raw` (`[8B magic][zstd][32B blake3]`),
+/// verifying its trailing BLAKE3 digest and bounding decompressed size to `max_bytes`.
+pub(crate) fn decode_zstd_framed(raw: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let rest = raw.strip_prefix(ZSTD_OBJECT_MAGIC)?;
+    let body_len = rest.len().checked_sub(32)?;
+    let (compressed, digest) = rest.split_at(body_len);
+    let mut decoder = zstd::stream::read::Decoder::new(compressed).ok()?;
+    decoder.window_log_max(ZSTD_WINDOW_LOG_MAX).ok()?;
+    let mut out = Vec::new();
+    decoder.take(max_bytes as u64 + 1).read_to_end(&mut out).ok()?;
+    if out.len() > max_bytes {
+        return None;
+    }
+    if blake3::hash(&out).as_bytes() != digest {
+        return None;
+    }
+    Some(out)
+}
+
 /// Restore the object to rustc's private output and check that it is
 /// complete before handing it to the linker. A miss goes through codegen,
 /// which atomically replaces a damaged entry in the store.
 pub(crate) fn cache_get(object: &Path, out: &Path) -> Option<u64> {
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
     let _ = std::fs::remove_file(out);
+    let mut src = std::fs::File::open(object).ok()?;
+    let file_len = src.metadata().ok()?.len();
+    let mut magic = [0u8; 8];
+    if file_len >= 8 + 32 && src.read_exact(&mut magic).is_ok() && &magic == ZSTD_OBJECT_MAGIC {
+        src.seek(SeekFrom::End(-32)).ok()?;
+        let mut expected_digest = [0u8; 32];
+        src.read_exact(&mut expected_digest).ok()?;
+        src.seek(SeekFrom::Start(8)).ok()?;
+        let comp_len = file_len - 8 - 32;
+        let mut decoder = zstd::stream::read::Decoder::new(src.take(comp_len)).ok()?;
+        decoder.window_log_max(ZSTD_WINDOW_LOG_MAX).ok()?;
+        let dst = std::fs::File::options().read(true).write(true).create_new(true).open(out).ok()?;
+        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, dst);
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            let n = decoder.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            total = total.checked_add(n as u64)?;
+            if total > MAX_OBJECT_BYTES {
+                return None;
+            }
+            hasher.update(&buf[..n]);
+            writer.write_all(&buf[..n]).ok()?;
+        }
+        if hasher.finalize().as_bytes() != &expected_digest {
+            return None;
+        }
+        let dst = writer.into_inner().ok()?;
+        let bytes = unsafe { rustc_data_structures::memmap::Mmap::map(dst) }.ok()?;
+        if !complete_object(&bytes) {
+            return None;
+        }
+        return Some(total);
+    }
+    drop(src);
     let len = std::fs::copy(object, out).ok()?.checked_sub(32)?;
     let file = std::fs::File::options().read(true).write(true).open(out).ok()?;
     {
@@ -2815,6 +2883,10 @@ pub(crate) fn cache_get(object: &Path, out: &Path) -> Option<u64> {
 /// it, or `None`.
 pub(crate) fn cache_read(object: &Path) -> Option<Vec<u8>> {
     let mut bytes = std::fs::read(object).ok()?;
+    if bytes.starts_with(ZSTD_OBJECT_MAGIC) {
+        let decoded = decode_zstd_framed(&bytes, MAX_OBJECT_BYTES as usize)?;
+        return complete_object(&decoded).then_some(decoded);
+    }
     let len = bytes.len().checked_sub(32)?;
     let (payload, digest) = bytes.split_at(len);
     if blake3::hash(payload).as_bytes() != digest || !complete_object(payload) {
@@ -2825,17 +2897,31 @@ pub(crate) fn cache_read(object: &Path) -> Option<Vec<u8>> {
 }
 
 /// Publish the payload and its checksum as one generation, so a reader
-/// cannot see a digest belonging to a different object.
+/// cannot see a digest belonging to a different object. Payloads of at least
+/// [`MIN_ZSTD_BYTES`] are stored zstd-1 compressed under [`ZSTD_OBJECT_MAGIC`].
 pub(crate) fn store_object(object: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let tmp = object.with_extension(format!("tmp{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    let mut f = std::fs::File::create_new(&tmp)?;
+    let f = std::fs::File::create_new(&tmp)?;
     let result = (|| {
-        f.write_all(bytes)?;
-        f.write_all(blake3::hash(bytes).as_bytes())?;
-        drop(f);
+        let digest = blake3::hash(bytes);
+        if bytes.len() >= MIN_ZSTD_BYTES {
+            let mut out = std::io::BufWriter::with_capacity(256 * 1024, f);
+            out.write_all(ZSTD_OBJECT_MAGIC)?;
+            let mut enc = zstd::stream::write::Encoder::new(out, ZSTD_OBJECT_LEVEL)?;
+            enc.write_all(bytes)?;
+            let mut out = enc.finish()?;
+            out.write_all(digest.as_bytes())?;
+            out.flush()?;
+            drop(out);
+        } else {
+            let mut f = f;
+            f.write_all(bytes)?;
+            f.write_all(digest.as_bytes())?;
+            drop(f);
+        }
         std::fs::rename(&tmp, object)
     })();
     if result.is_err() {
@@ -2907,6 +2993,45 @@ fn cached_object_requires_the_whole_file() {
             assert!(!complete_object(&bytes[..end]), "{format:?} accepted {end}/{} bytes", bytes.len());
         }
     }
+}
+
+#[test]
+fn large_cached_objects_compress_with_zstd_and_detect_corruption() {
+    use object::{Architecture, BinaryFormat, Endianness, write};
+    let mut obj = write::Object::new(BinaryFormat::Coff, Architecture::X86_64, Endianness::Little);
+    let text = obj.section_id(write::StandardSection::Text);
+    obj.append_section_data(text, &vec![0x90u8; 64 * 1024], 16);
+    obj.add_symbol(write::Symbol {
+        name: b"large_entry".to_vec(),
+        value: 0,
+        size: 64 * 1024,
+        kind: object::SymbolKind::Text,
+        scope: object::SymbolScope::Dynamic,
+        weak: false,
+        section: write::SymbolSection::Section(text),
+        flags: object::SymbolFlags::None,
+    });
+    let bytes = obj.write().unwrap();
+    assert!(bytes.len() >= MIN_ZSTD_BYTES);
+    let dir = std::env::temp_dir().join(format!("forge-object-zstd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (entry, output) = (dir.join("entry.o"), dir.join("out.o"));
+    store_object(&entry, &bytes).unwrap();
+    let on_disk = std::fs::read(&entry).unwrap();
+    assert!(on_disk.starts_with(ZSTD_OBJECT_MAGIC));
+    assert!(on_disk.len() < bytes.len() / 4, "expected strong compression, got {} vs {}", on_disk.len(), bytes.len());
+    assert_eq!(cache_get(&entry, &output), Some(bytes.len() as u64));
+    assert_eq!(std::fs::read(&output).unwrap(), bytes);
+    assert_eq!(cache_read(&entry).as_deref(), Some(bytes.as_slice()));
+    // Flip a byte in the trailing digest -> rejected by both cache_get and cache_read.
+    let mut corrupt = on_disk.clone();
+    let last = corrupt.len() - 1;
+    corrupt[last] ^= 1;
+    std::fs::write(&entry, &corrupt).unwrap();
+    assert_eq!(cache_get(&entry, &output), None);
+    assert_eq!(cache_read(&entry), None);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

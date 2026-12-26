@@ -646,9 +646,23 @@ fn key_inner(c: &Compile, text: &[u8], env: &KeyEnv<'_>, check_clock: bool) -> O
     }
     // Diagnostics can name the working directory where no argument does.
     h_exact.field(cwd.as_os_str().as_encoded_bytes());
-    for arg in std::iter::once(&c.source).chain(&c.options) {
-        h_shared.field(shared(arg, prefixes).as_bytes());
-        h_exact.field(arg);
+    if c.plain_asm && !c.debug {
+        // Non-debug plain assembly (such as rustc_codegen_forge's per-CGU
+        // `.asm.s` stubs) typically embeds no source filename in the `.o`.
+        // Omit `c.source` from the shared key and record its filename in
+        // `moved` so `save()` still falls back to `exact` if the object or
+        // stderr actually names the file.
+        h_exact.field(&c.source);
+        moved.extend(Path::new(&c.source).file_name().map(OsStr::to_owned));
+        for arg in &c.options {
+            h_shared.field(shared(arg, prefixes).as_bytes());
+            h_exact.field(arg);
+        }
+    } else {
+        for arg in std::iter::once(&c.source).chain(&c.options) {
+            h_shared.field(shared(arg, prefixes).as_bytes());
+            h_exact.field(arg);
+        }
     }
     let mut body_shared: Option<Vec<u8>> = None;
     let mut pos = 0usize;
@@ -1063,8 +1077,12 @@ fn save<'a>(
 ) -> Option<(&'a str, bool)> {
     fs::symlink_metadata(output).ok().filter(|md| md.is_file())?;
     let object = fs::read(output).ok()?;
-    // Debug information can hold a path in two parts, cut anywhere.
-    let described = key.moved.iter().any(|name| memchr::memmem::find(&object, name.as_encoded_bytes()).is_some());
+    // Debug information can hold a path in two parts, cut anywhere; plain
+    // assembly omitted from the shared key also checks stderr for its name.
+    let described = key.moved.iter().any(|name| {
+        memchr::memmem::find(&object, name.as_encoded_bytes()).is_some()
+            || memchr::memmem::find(stderr, name.as_encoded_bytes()).is_some()
+    });
     let object_local = described || {
         let text = Text::new(&object);
         prefixes.iter().any(|(path, _)| text.names(path))
@@ -3861,6 +3879,29 @@ mod tests {
         for text in ["asm(\".incbin \\\"x\\\"\");", "f(__builtin_FILE());", "#pragma GCC pch_preprocess \"x\""] {
             assert!(hash("one", "-O2", text).is_none(), "{text}");
         }
+    }
+
+    #[test]
+    fn non_debug_plain_asm_shares_key_across_temp_filenames() {
+        let dir = crate::store::test_dir("native-plain-asm-shared");
+        let a = dir.join("crate_a.rcgu.0.asm.s");
+        let b = dir.join("crate_b.rcgu.1.asm.s");
+        let asm = b".text\n";
+        fs::write(&a, asm).unwrap();
+        fs::write(&b, asm).unwrap();
+        let parse_s = |src: &Path| {
+            let args: Vec<OsString> = ["-c", "-o", "out.o"].into_iter().map(OsString::from).chain([src.as_os_str().to_owned()]).collect();
+            parse(&args).unwrap()
+        };
+        let ca = parse_s(&a);
+        let cb = parse_s(&b);
+        assert!(ca.plain_asm && !ca.debug);
+        let ka = key(&ca, "gcc-15", "gcc", asm, &[], &[], &dir).unwrap();
+        let kb = key(&cb, "gcc-15", "gcc", asm, &[], &[], &dir).unwrap();
+        assert_eq!(ka.shared, kb.shared, "identical non-debug .s content must share key across temp filenames");
+        assert_ne!(ka.exact, kb.exact);
+        assert!(ka.moved.contains(OsStr::new("crate_a.rcgu.0.asm.s")));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

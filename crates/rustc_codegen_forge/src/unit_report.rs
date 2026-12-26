@@ -199,6 +199,18 @@ pub(crate) fn library_reused(module: &str, source: &str) {
     let _ = append(report, &format!("reuse library {source} {module}\n"));
 }
 
+/// Records the filename of a self-contained `.local` backend record written
+/// under `<lto_dir>/libraries/` so the wrapper can remove it once a guarded
+/// unit passes the dylib guard and is stored in `v2/blobs`.
+pub(crate) fn local_record_written(path: &Path) {
+    let Some(report) = report() else { return };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return };
+    if name.contains(['/', '\\', '\n', '\r', '\t', ' ']) || !name.ends_with(".local") {
+        return;
+    }
+    let _ = append(report, &format!("local-record {name}\n"));
+}
+
 /// The metadata loader rustc gets from this backend: the default one,
 /// with every dylib query noted first.
 pub(crate) struct GuardedLoader {

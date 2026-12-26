@@ -40,32 +40,43 @@ pub(crate) struct Record {
 
 impl Record {
     pub(crate) fn read(&self) -> Option<Vec<u8>> {
-        let mut file = File::open(&self.path).ok()?;
+        let file = File::open(&self.path).ok()?;
         let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-        if !(ENVELOPE..=MAX_RECORD).contains(&len) {
+        if len < ENVELOPE || len > MAX_RECORD + 64 {
             return None;
         }
-        let mut key = [0; 32];
-        file.read_exact(&mut key).ok()?;
-        if key != self.input {
-            return None;
-        }
-        let mut bytes = vec![0; len - ENVELOPE];
-        file.read_exact(&mut bytes).ok()?;
-        let mut checksum = [0; 32];
-        file.read_exact(&mut checksum).ok()?;
-        let mut hash = blake3::Hasher::new();
-        if hash.update(&key).update(&bytes).finalize().as_bytes() != &checksum {
-            return None;
-        }
+        let mut raw = Vec::with_capacity(len);
+        file.take(len as u64).read_to_end(&mut raw).ok()?;
+        let bytes = if raw.starts_with(super::ZSTD_OBJECT_MAGIC) {
+            let decoded = super::decode_zstd_framed(&raw, MAX_RECORD - 32)?;
+            if decoded.len() < 32 || decoded[..32] != self.input {
+                return None;
+            }
+            decoded[32..].to_vec()
+        } else {
+            if len > MAX_RECORD {
+                return None;
+            }
+            let (key, rest) = raw.split_first_chunk::<32>()?;
+            if *key != self.input {
+                return None;
+            }
+            let body_len = rest.len().checked_sub(32)?;
+            let (body, checksum) = rest.split_at(body_len);
+            let mut hash = blake3::Hasher::new();
+            if hash.update(key).update(body).finalize().as_bytes() != checksum {
+                return None;
+            }
+            body.to_vec()
+        };
         let _ = File::options().write(true).open(&self.path)
             .and_then(|f| f.set_modified(std::time::SystemTime::now()));
         Some(bytes)
     }
 
-    pub(crate) fn write(&self, prefix: &[u8], bytes: &[u8]) {
+    pub(crate) fn write(&self, prefix: &[u8], bytes: &[u8]) -> bool {
         if prefix.len().saturating_add(bytes.len()) > MAX_RECORD - ENVELOPE {
-            return;
+            return false;
         }
         let mut payload = Vec::with_capacity(32 + prefix.len() + bytes.len());
         payload.extend_from_slice(&self.input);
@@ -74,8 +85,9 @@ impl Record {
         if let Some(dir) = self.path.parent()
             && fs::create_dir_all(dir).is_ok()
         {
-            let _ = super::store_object(&self.path, &payload);
+            return super::store_object(&self.path, &payload).is_ok();
         }
+        false
     }
 
     /// The shrinker is a pure function of the linked module. Include all
@@ -184,21 +196,36 @@ impl Entry {
     fn restore_from_store(&self, sidecar: &Path) -> Option<Vec<u8>> {
         let payload = self.record.read()?;
         let (digest, object) = payload.split_first_chunk::<32>()?;
-        // The wrapper places the original sidecar in its BLAKE3 blob
-        // store after rustc exits. If the unit was never stored or GC
-        // reclaimed it, compile normally.
-        let blob = File::open(self.blob_path(digest)).ok()?;
-        let size = usize::try_from(blob.metadata().ok()?.len()).ok()?;
-        if size > MAX_RECORD {
-            return None;
-        }
-        let mut ir = Vec::with_capacity(size);
-        blob.take(size as u64 + 1).read_to_end(&mut ir).ok()?;
-        if ir.len() != size || blake3::hash(&ir).as_bytes() != digest {
-            return None;
-        }
+        // The wrapper places the original sidecar in its BLAKE3 blob store
+        // (raw `<hex>` or zstd-compressed `<hex>.zst`) after rustc exits.
+        // If the unit was never stored or GC reclaimed it, compile normally.
+        let ir = self.read_blob_verified(digest)?;
         write_sidecar(sidecar, &ir)?;
         Some(object.to_vec())
+    }
+
+    fn read_blob_verified(&self, digest: &[u8; 32]) -> Option<Vec<u8>> {
+        if let Ok(blob) = File::open(self.blob_path(digest))
+            && let Ok(size) = blob.metadata().ok().and_then(|m| usize::try_from(m.len()).ok()).ok_or(())
+            && size <= MAX_RECORD
+        {
+            let mut ir = Vec::with_capacity(size);
+            if blob.take(size as u64 + 1).read_to_end(&mut ir).is_ok()
+                && ir.len() == size
+                && blake3::hash(&ir).as_bytes() == digest
+            {
+                return Some(ir);
+            }
+        }
+        let zst = File::open(self.compressed_blob_path(digest)).ok()?;
+        let mut decoder = zstd::stream::read::Decoder::new(zst).ok()?;
+        decoder.window_log_max(super::ZSTD_WINDOW_LOG_MAX).ok()?;
+        let mut ir = Vec::new();
+        decoder.take(MAX_RECORD as u64 + 1).read_to_end(&mut ir).ok()?;
+        if ir.len() > MAX_RECORD || blake3::hash(&ir).as_bytes() != digest {
+            return None;
+        }
+        Some(ir)
     }
 
     /// The local record: magic, both lengths and the sidecar's digest
@@ -214,6 +241,12 @@ impl Entry {
         let hex = blake3::Hash::from_bytes(*digest).to_hex();
         let name = hex.as_str();
         self.blobs.join(&name[..2]).join(name)
+    }
+
+    fn compressed_blob_path(&self, digest: &[u8; 32]) -> PathBuf {
+        let hex = blake3::Hash::from_bytes(*digest).to_hex();
+        let name = hex.as_str();
+        self.blobs.join(&name[..2]).join(format!("{name}.zst"))
     }
 
     pub(crate) fn publish(&self, sidecar: &Path, object: &[u8]) {
@@ -257,7 +290,9 @@ impl Entry {
         prefix.extend_from_slice(&(object.len() as u64).to_le_bytes());
         prefix.extend_from_slice(blake3::hash(&ir).as_bytes());
         prefix.extend_from_slice(&ir);
-        self.local.write(&prefix, object);
+        if self.local.write(&prefix, object) {
+            crate::unit_report::local_record_written(&self.local.path);
+        }
     }
 }
 
@@ -473,6 +508,20 @@ mod tests {
         fs::remove_file(&sidecar).unwrap();
         assert_eq!(entry.restore(&sidecar).map(|(o, _)| o).as_deref(), Some(b"object via file".as_slice()));
         assert_eq!(fs::read(&sidecar).unwrap(), on_disk);
+
+        // Compressed `<blake3>.zst` sidecar blob in v2/blobs must restore identically
+        // when the raw blob is absent (Windows NTFS compact store).
+        fs::remove_file(&expected_blob).unwrap();
+        let zst_blob = entry.compressed_blob_path(&digest);
+        fs::write(&zst_blob, zstd::bulk::compress(&on_disk, 1).unwrap()).unwrap();
+        fs::remove_file(&sidecar).unwrap();
+        assert_eq!(entry.restore(&sidecar).map(|(o, _)| o).as_deref(), Some(b"object via file".as_slice()));
+        assert_eq!(fs::read(&sidecar).unwrap(), on_disk);
+
+        // Corrupted `.zst` blob must be rejected cleanly.
+        fs::write(&zst_blob, zstd::bulk::compress(b"wrong sidecar bytes", 1).unwrap()).unwrap();
+        fs::remove_file(&sidecar).unwrap();
+        assert!(entry.restore(&sidecar).is_none());
 
         fs::remove_dir_all(dir).unwrap();
     }

@@ -293,12 +293,12 @@ pub fn cargo_ok(_input: TokenStream) -> TokenStream {
     let stderr1 = String::from_utf8_lossy(&out1.stderr);
     assert!(out1.status.success(), "spawn build 1 failed: {stderr1}");
 
-    // Verify the compiled proc-macro sidecar was explicitly recorded as clean (`2\t0\t`).
+    // Verify the compiled proc-macro sidecar was explicitly recorded as clean (`3:<judge>\t0\t`).
     let sidecar = find_impure_sidecar(&target1, "spawn_mac")
         .expect("spawn_mac .impure-macro sidecar must exist");
     let sidecar_text = fs::read_to_string(&sidecar).unwrap();
     assert!(
-        sidecar_text.starts_with("2\t0\t"),
+        sidecar_text.starts_with("3:") && sidecar_text.split('\t').nth(1) == Some("0"),
         "expected subprocess-spawning proc-macro to be marked clean, got: {sidecar_text:?}"
     );
 
@@ -1042,12 +1042,12 @@ pub fn pure_val(_input: TokenStream) -> TokenStream {
     assert!(!target.join(".forge-ids/impure-macros").exists());
     assert!(!store.join("v2/impure-macros").exists());
 
-    // `pure_mac`'s sidecar in `target` must still be clean (`2\t0\t`), never poisoned.
+    // `pure_mac`'s sidecar in `target` must still be clean (`3:<judge>\t0\t`), never poisoned.
     let pure_sidecar = find_impure_sidecar(&target, "pure_mac")
         .expect("pure_mac .impure-macro sidecar must exist");
     let pure_sidecar_text = fs::read_to_string(&pure_sidecar).unwrap();
     assert!(
-        pure_sidecar_text.starts_with("2\t0\t"),
+        pure_sidecar_text.starts_with("3:") && pure_sidecar_text.split('\t').nth(1) == Some("0"),
         "concurrent target/site/ writer must not poison pure_mac sidecar, got: {pure_sidecar_text:?}"
     );
 

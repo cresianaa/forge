@@ -322,8 +322,11 @@ fn warm_incremental_three_crate_chain_skips_output_and_extern_hashing() {
             );
             let imp_path = PathBuf::from(format!("{}.impure-macro", rec_path.display()));
             let imp = fs::read_to_string(&imp_path).expect("stamp-keyed .impure-macro sidecar");
+            let mut imp_fields = imp.split('\t');
             assert!(
-                imp.starts_with("2\t0\t-\t"),
+                imp_fields.next().is_some_and(|v| v.starts_with("3:"))
+                    && imp_fields.next() == Some("0")
+                    && imp_fields.next() == Some("-"),
                 "expected stamp-only .impure-macro sidecar in {}: {imp:?}",
                 imp_path.display()
             );

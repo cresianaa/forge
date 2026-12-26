@@ -66,37 +66,75 @@ pub(super) fn eviction_order(final_link: bool, used: SystemTime, now: SystemTime
 
 /// Whether Cargo put its hash of the package, the profile, the target and
 /// the features in a file name: `app-0123456789abcdef.exe`.
-fn has_cargo_hash(name: &str) -> bool {
+pub(crate) fn has_cargo_hash(name: &str) -> bool {
     name.split('.')
         .next()
         .and_then(|stem| stem.rsplit_once('-'))
         .is_some_and(|(_, hash)| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
-/// What a final link is a version of: its crate, its files and its root
-/// source file (rustc names that one first).
+/// What a final link is a version of: its crate, its files, its root source
+/// file (rustc names that one first), and (when the output names omit Cargo's
+/// hash) Cargo's `-C metadata` identifier.
 #[derive(PartialEq, Eq, Hash)]
 pub(super) struct FinalArtifact {
     crate_name: String,
     files: Vec<String>,
     root: String,
+    artifact_id: Option<String>,
 }
 
 impl FinalArtifact {
-    /// `None` for a unit that is no final link, and for one with a file name
-    /// without a hash (`app.exe` of an MSVC build, a `cdylib`): the binaries
-    /// of a debug and a release build, or of two projects, look the same
-    /// then, and one is not an old version of the other.
+    /// `None` for a unit that is no final link, and for an unhashed binary
+    /// without a recorded `artifact_id` (`app.exe` of an older manifest): the
+    /// binaries of a debug and a release build, or of two projects, look the
+    /// same then, and one is not an old version of the other.
     pub(super) fn of(m: &Manifest) -> Option<FinalArtifact> {
-        if !m.final_link || m.outputs.is_empty() || !m.outputs.iter().all(|o| has_cargo_hash(&o.rel)) {
+        if !m.final_link || m.outputs.is_empty() {
+            return None;
+        }
+        let hashed = m.outputs.iter().all(|o| has_cargo_hash(&o.rel));
+        if !hashed && m.artifact_id.is_none() {
             return None;
         }
         Some(FinalArtifact {
             crate_name: m.crate_name.clone(),
             files: m.outputs.iter().map(|o| o.rel.clone()).collect(),
             root: m.inputs.first()?.0.clone(),
+            artifact_id: if hashed { None } else { m.artifact_id.clone() },
         })
     }
+}
+
+/// The old versions of whole-program `.o` files under `v2/lto/<deps>/`
+/// (excluding `libraries/` and `wasm/`), by position, lowest first: not among
+/// the [`KEPT_VERSIONS`] used last in their dependency generation, and not
+/// used for [`OLD_VERSION_AGE`].
+pub(super) fn old_lto_objects<'a>(objects: impl Iterator<Item = (&'a Path, SystemTime)>, now: SystemTime) -> Vec<usize> {
+    let mut by_deps: HashMap<&'a OsStr, Vec<(SystemTime, usize)>> = HashMap::new();
+    for (at, (path, used)) in objects.enumerate() {
+        if !path.extension().is_some_and(|ext| ext == "o") {
+            continue;
+        }
+        let Some(parent) = path.parent().and_then(Path::file_name) else { continue };
+        let is_deps_key = parent
+            .to_str()
+            .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        if is_deps_key {
+            by_deps.entry(parent).or_default().push((used, at));
+        }
+    }
+    let mut old: Vec<usize> = by_deps
+        .into_values()
+        .flat_map(|mut items| {
+            items.sort_unstable_by(|a, b| b.cmp(a));
+            items.into_iter().skip(KEPT_VERSIONS)
+        })
+        .filter(|(used, _)| age(*used, now) >= OLD_VERSION_AGE)
+        .map(|(_, at)| at)
+        .collect();
+    old.sort_unstable();
+    old
 }
 
 /// The old versions among `units` (what each is a version of, and when it was
@@ -139,10 +177,20 @@ impl Store {
         old.into_iter().map(|at| units[at].0.clone()).collect()
     }
 
+    /// Whether there are whole-program `.o` files ready to retire under
+    /// `v2/lto/<deps>/`.
+    pub(super) fn has_old_lto_objects(&self, now: SystemTime) -> bool {
+        let entries: Vec<_> = self.lto_objects().filter_map(cache_file).collect();
+        if !entries.iter().any(|(_, _, used)| age(*used, now) >= OLD_VERSION_AGE) {
+            return false;
+        }
+        !old_lto_objects(entries.iter().map(|(p, _, used)| (p.as_path(), *used)), now).is_empty()
+    }
+
     /// Whether an automatic collection finds something to drop in a store
     /// below its size limit: an entry not used for `max_age`, or an old
-    /// version of a final link. Looks without the store's lock, as a unit
-    /// compiled while a collection holds that is not stored.
+    /// version of a final link or whole-program LTO object. Looks without the
+    /// store's lock, as a unit compiled while a collection holds that is not stored.
     pub(super) fn has_unused(&self, max_age: Duration, now: SystemTime) -> bool {
         let quarantined = root_entries(&self.quarantine_dir()).into_iter().filter_map(|entry| fs::symlink_metadata(entry.path()).ok()?.modified().ok());
         self.manifest_entries()
@@ -152,6 +200,7 @@ impl Store {
             .chain(quarantined)
             .any(|used| age(used, now) >= max_age)
             || !self.old_version_manifests(now).is_empty()
+            || self.has_old_lto_objects(now)
     }
 
     /// How many units no build used for `limit`, and the bytes that go with

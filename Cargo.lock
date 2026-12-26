@@ -1378,6 +1378,7 @@ dependencies = [
  "object 0.37.3",
  "rustc-hash",
  "smallvec",
+ "zstd",
 ]
 
 [[package]]

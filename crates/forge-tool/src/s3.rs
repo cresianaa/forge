@@ -1112,6 +1112,7 @@ pub fn decode_manifest_json(bytes: &[u8]) -> Result<(String, Manifest), String> 
         stderr: stderr.to_string(),
         stdout: stdout.to_string(),
         final_link: false,
+        artifact_id: None,
         part: None,
     };
     Ok((k2.to_string(), manifest))
@@ -2166,6 +2167,7 @@ timeout_secs = 45
             stderr: blob_sha.clone(),
             stdout: String::new(),
             final_link: false,
+            artifact_id: None,
             part: None,
         };
         let encoded = encode_manifest_json(&k2, &m).unwrap();

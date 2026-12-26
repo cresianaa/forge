@@ -3316,7 +3316,7 @@ struct ObjectStreamWriter<'a> {
 
 struct WholeProgramCacheStream {
     tmp: PathBuf,
-    writer: Option<std::fs::File>,
+    writer: Option<zstd::stream::write::Encoder<'static, std::io::BufWriter<std::fs::File>>>,
     hasher: blake3::Hasher,
     committed: bool,
 }
@@ -3376,15 +3376,22 @@ impl<'a> ObjectStreamWriter<'a> {
                 .transpose()
                 .ok()
                 .flatten()
-                .and_then(|()| std::fs::File::create_new(&tmp).ok());
-            if let Some(file) = opened {
+                .and_then(|()| std::fs::File::create_new(&tmp).ok())
+                .and_then(|file| {
+                    use std::io::Write as _;
+                    let mut buf = std::io::BufWriter::with_capacity(256 * 1024, file);
+                    buf.write_all(crate::lto::ZSTD_OBJECT_MAGIC).ok()?;
+                    zstd::stream::write::Encoder::new(buf, crate::lto::ZSTD_OBJECT_LEVEL).ok()
+                });
+            if let Some(encoder) = opened {
                 self.cache_stream = Some(WholeProgramCacheStream {
                     tmp,
-                    writer: Some(file),
+                    writer: Some(encoder),
                     hasher: blake3::Hasher::new(),
                     committed: false,
                 });
             } else {
+                let _ = std::fs::remove_file(&tmp);
                 self.cache_failed = true;
             }
         }
@@ -3429,11 +3436,12 @@ impl<'a> ObjectStreamWriter<'a> {
                 None => true,
             };
             if drop_ok
-                && let Some(mut writer) = stream.writer.take()
-                && writer.write_all(stream.hasher.finalize().as_bytes()).is_ok()
-                && writer.flush().is_ok()
+                && let Some(encoder) = stream.writer.take()
+                && let Ok(mut out) = encoder.finish()
+                && out.write_all(stream.hasher.finalize().as_bytes()).is_ok()
+                && out.flush().is_ok()
             {
-                drop(writer);
+                drop(out);
                 if std::fs::rename(&stream.tmp, object).is_ok() {
                     stream.committed = true;
                     crate::lto::cache_note(object, hint);

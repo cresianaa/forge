@@ -62,6 +62,7 @@ mod unused;
 #[cfg(windows)]
 pub(crate) use compact::find_rmeta;
 pub use compact::Part;
+pub(crate) use unused::has_cargo_hash;
 pub use unused::{UNUSED_AGE, format_age, parse_age, parse_max_age};
 
 /// Active on-disk store layout version (`v2` = BLAKE3 content addressing).
@@ -1302,6 +1303,39 @@ const MAX_INCR_NAME_LEN: usize = 4096;
 
 /// Fast zstd compression level used for workspace incremental session packs.
 pub const INCR_ZSTD_LEVEL: i32 = 1;
+
+/// Magic prefix for zstd-compressed native direct-mode manifests in `v2/direct/`.
+const DIRECT_ZSTD_MAGIC: &[u8; 8] = b"FDIRZ001";
+
+/// Maximum uncompressed bytes accepted when GC inspects a direct-mode manifest.
+const MAX_GC_DIRECT_BYTES: usize = 2 << 20;
+
+/// Reads a direct-mode manifest file (either `FDIRZ001` zstd-compressed or
+/// legacy plain UTF-8) bounded to `max_bytes` uncompressed.
+fn read_direct_file(path: &Path, max_bytes: usize) -> Option<String> {
+    let md = fs::symlink_metadata(path).ok()?;
+    if !md.is_file() || md.len() > (max_bytes as u64).saturating_add(DIRECT_ZSTD_MAGIC.len() as u64) {
+        return None;
+    }
+    let mut file = open_regular(path).ok()?;
+    let cap = (max_bytes as u64).saturating_add(DIRECT_ZSTD_MAGIC.len() as u64);
+    let mut buf = Vec::with_capacity(md.len().min(cap) as usize);
+    (&mut file).take(cap.saturating_add(1)).read_to_end(&mut buf).ok()?;
+    if let Some(packed) = buf.strip_prefix(DIRECT_ZSTD_MAGIC) {
+        let mut decoder = zstd::stream::read::Decoder::new(packed).ok()?;
+        decoder.window_log_max(MAX_LOCAL_ZSTD_WINDOW_LOG).ok()?;
+        let mut decoded = Vec::new();
+        decoder.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut decoded).ok()?;
+        if decoded.len() > max_bytes {
+            return None;
+        }
+        return String::from_utf8(decoded).ok();
+    }
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
 
 /// Magic header for deterministic solid-zstd workspace incremental packs.
 const INCR_PACK_MAGIC: [u8; 8] = *b"FINCR002";
@@ -2565,6 +2599,11 @@ pub struct Manifest {
     /// same as before the mark existed, and one without it (every older
     /// manifest) is a library.
     pub final_link: bool,
+    /// Optional Cargo `-C metadata` identifier recorded for final links whose
+    /// output filenames omit Cargo's hash (e.g. `app.exe` under the new build
+    /// layout or MSVC), so automatic GC can retire old versions of the same
+    /// binary without conflating debug/release builds or different projects.
+    pub artifact_id: Option<String>,
     /// Source files rustc read (from its dep-info) and their hashes.
     pub inputs: Vec<(String, String)>,
     /// Environment variables rustc read (`env!`), `None` when unset.
@@ -2588,6 +2627,9 @@ impl Manifest {
         writeln!(s, "created\t{}\nms\t{}", self.created, self.compile_ms).unwrap();
         if self.final_link {
             s.push_str("final-link\n");
+        }
+        if let Some(id) = &self.artifact_id {
+            writeln!(s, "artifact-id\t{}", esc(id)).unwrap();
         }
         for (path, sha) in &self.inputs {
             writeln!(s, "in\t{sha}\t{}", esc(path)).unwrap();
@@ -2632,6 +2674,12 @@ impl Manifest {
                 "created" => m.created = fields.next()?.parse().ok()?,
                 "ms" => m.compile_ms = fields.next()?.parse().ok()?,
                 "final-link" => m.final_link = true,
+                "artifact-id" => {
+                    let id = unesc(fields.next()?);
+                    if id.is_empty() || m.artifact_id.replace(id).is_some() {
+                        return None;
+                    }
+                }
                 "in" => {
                     let sha = fields.next()?;
                     m.inputs.push((unesc(fields.next()?), sha.to_string()));
@@ -4194,6 +4242,26 @@ impl Store {
     /// key of what the step read (the wrapper tells it; see `gc`).
     pub fn lto_dir(&self) -> PathBuf {
         self.root.join("lto")
+    }
+
+    /// Removes a self-contained `.local` library record under
+    /// `v2/lto/libraries/<name>` after a guarded unit passes the dylib guard
+    /// and is stored in `v2/blobs`. Rejects anything other than `<32hex>.local`.
+    pub fn remove_local_lto_record(&self, name: &str) -> io::Result<()> {
+        let Some(stem) = name.strip_suffix(".local") else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad local LTO record name"));
+        };
+        if stem.len() != 32 || !stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad local LTO record name"));
+        }
+        let dir = self.lto_dir().join("libraries");
+        self.check_dirs(&dir)?;
+        let path = dir.join(name);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Held shared by a writer from the first file it adds for a unit until
@@ -6148,7 +6216,8 @@ impl Store {
     }
 
     /// Reads a direct-mode manifest if it is a regular file within the store
-    /// and does not exceed `max_bytes`.
+    /// and its uncompressed size does not exceed `max_bytes`. Transparently
+    /// decodes both zstd-compressed (`FDIRZ001`) and legacy plain-text files.
     #[cfg(any(unix, windows))]
     pub(crate) fn read_direct(&self, key: &str, max_bytes: usize) -> Option<String> {
         if !valid_blob_id(key) {
@@ -6157,27 +6226,27 @@ impl Store {
         let path = self.direct_path(key);
         let dir = path.parent()?;
         self.check_dirs(dir).ok()?;
-        let md = fs::symlink_metadata(&path).ok()?;
-        if !md.is_file() || md.len() > max_bytes as u64 {
-            return None;
-        }
-        let mut file = open_regular(&path).ok()?;
-        let mut buf = Vec::with_capacity(md.len().min(max_bytes as u64) as usize);
-        let mut limited = (&mut file).take((max_bytes as u64).saturating_add(1));
-        limited.read_to_end(&mut buf).ok()?;
-        if buf.len() > max_bytes {
-            return None;
-        }
-        String::from_utf8(buf).ok()
+        read_direct_file(&path, max_bytes)
     }
 
-    /// Atomically writes a direct-mode manifest under `v2/direct/<ab>/<key>`.
+    /// Atomically writes a direct-mode manifest under `v2/direct/<ab>/<key>`,
+    /// compressing manifests of at least 1 KiB with zstd level 1 when smaller.
     #[cfg(any(unix, windows))]
     pub(crate) fn write_direct(&self, key: &str, text: &str) -> io::Result<()> {
         if !valid_blob_id(key) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad store key"));
         }
-        self.write_file(&self.direct_path(key), text.as_bytes())
+        let raw = text.as_bytes();
+        if raw.len() >= 1024
+            && let Ok(packed) = zstd::bulk::compress(raw, 1)
+            && DIRECT_ZSTD_MAGIC.len() + packed.len() < raw.len()
+        {
+            let mut framed = Vec::with_capacity(DIRECT_ZSTD_MAGIC.len() + packed.len());
+            framed.extend_from_slice(DIRECT_ZSTD_MAGIC);
+            framed.extend_from_slice(&packed);
+            return self.write_file(&self.direct_path(key), &framed);
+        }
+        self.write_file(&self.direct_path(key), raw)
     }
 
     fn incr_dir(&self, k1: &str) -> PathBuf {
@@ -7923,6 +7992,36 @@ impl Store {
                 objects.push((path, len, mtime, true));
             }
         }
+        // Old versions of a whole-program `.o` under `v2/lto/<deps>/`: each
+        // edit of a binary adds a large new `.o` inside the same dependency
+        // generation. Keep the latest few versions and drop older ones once
+        // unused for a day, along with any companion `.linked-drop`.
+        if automatic {
+            let mut removed_drops: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+            for at in unused::old_lto_objects(objects.iter().map(|(p, _, t, _)| (p.as_path(), *t)), now).into_iter().rev() {
+                if fs::remove_file(&objects[at].0).is_err() {
+                    continue;
+                }
+                let (path, len, _, _) = objects.swap_remove(at);
+                report.blobs_removed += 1;
+                report.bytes_left -= len;
+                report.bytes_freed += len;
+                removed_drops.insert(path.with_extension("linked-drop"));
+            }
+            if !removed_drops.is_empty() {
+                let mut i = 0;
+                while i < objects.len() {
+                    if removed_drops.contains(&objects[i].0) && fs::remove_file(&objects[i].0).is_ok() {
+                        let (_, len, _, _) = objects.swap_remove(i);
+                        report.blobs_removed += 1;
+                        report.bytes_left -= len;
+                        report.bytes_freed += len;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
         // Quarantined entries are kept for inspection, as long as old units.
         // (Never followed: one may be a link.)
         for entry in root_entries(&self.quarantine_dir()) {
@@ -8252,7 +8351,7 @@ impl Store {
                 let len = record_size(&record).unwrap_or(0);
                 let keep = !opts.all
                     && record.file_type().is_ok_and(|t| t.is_file())
-                    && read_manifest_text(&path).ok().is_some_and(|text| {
+                    && read_direct_file(&path, MAX_GC_DIRECT_BYTES).is_some_and(|text| {
                         text.lines().any(|line| line.strip_prefix("obj\t").is_some_and(|k| live_keys.contains(k)))
                     });
                 if keep {
@@ -8793,6 +8892,7 @@ mod tests {
             created: now_secs(),
             compile_ms: 12,
             final_link: false,
+            artifact_id: None,
             inputs: vec![("src/a b.rs".into(), hash::hex_of(b"x"))],
             env: vec![("A".into(), Some("tab\there\\n".into())), ("B".into(), None)],
             outputs: vec![Output { rel: name.to_string(), sha, size: content.len() as u64, exec: false }],
@@ -12099,6 +12199,105 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Unhashed binaries (`app.exe` under Cargo's new layout or MSVC) that carry
+    /// Cargo's `-C metadata` `artifact_id` retire old versions per profile while
+    /// leaving other profiles untouched, and whole-program `.o` files under the
+    /// same `v2/lto/<deps>/` generation also retire beyond the latest three.
+    #[test]
+    fn auto_gc_retires_artifact_id_binaries_and_old_lto_objects() {
+        let dir = test_dir("gc-auto-artifact-id-and-lto");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let now = SystemTime::now();
+        let k2 = "1".repeat(64);
+        let mk_bin = |n: u64, artifact_id: &str, hours: u64| {
+            let k1 = format!("{n:064x}");
+            let mut m = put(&store, &dir, &k1, &k2, "app.exe", &[n as u8; 1000]);
+            m.final_link = true;
+            m.artifact_id = Some(artifact_id.to_owned());
+            m.inputs = vec![("src/main.rs".into(), hash::hex_of(b"main"))];
+            store.write_manifest(&k1, &k2, &m).unwrap();
+            let path = store.unit_dir(&k1).join(&k2);
+            set_mtime(&path, now - Duration::from_secs(hours * HOUR));
+            path
+        };
+        // 5 release versions (oldest 2 past 24h) + 2 debug versions (different artifact_id).
+        let rel = [
+            mk_bin(10, "075128fd814fb61f", 60),
+            mk_bin(11, "075128fd814fb61f", 48),
+            mk_bin(12, "075128fd814fb61f", 30),
+            mk_bin(13, "075128fd814fb61f", 28),
+            mk_bin(14, "075128fd814fb61f", 26),
+        ];
+        let dbg = [
+            mk_bin(20, "aaaaaaaaaaaaaaaa", 70),
+            mk_bin(21, "aaaaaaaaaaaaaaaa", 65),
+        ];
+        // 5 whole-program `.o` objects in one 32-hex deps generation + 4 in `libraries/` (untouched).
+        let deps = store.lto_dir().join("d8dc5416e1e046df1122334455667788");
+        let libs = store.lto_dir().join("libraries");
+        fs::create_dir_all(&deps).unwrap();
+        fs::create_dir_all(&libs).unwrap();
+        let mk_lto = |parent: &Path, name: &str, hours: u64| {
+            let p = parent.join(name);
+            fs::write(&p, [9u8; 4096]).unwrap();
+            set_mtime(&p, now - Duration::from_secs(hours * HOUR));
+            p
+        };
+        let lto_o = [
+            mk_lto(&deps, "01.o", 60),
+            mk_lto(&deps, "02.o", 48),
+            mk_lto(&deps, "03.o", 30),
+            mk_lto(&deps, "04.o", 28),
+            mk_lto(&deps, "05.o", 26),
+        ];
+        let lto_drop = mk_lto(&deps, "01.linked-drop", 60);
+        let lib_o = [
+            mk_lto(&libs, "a.o", 60),
+            mk_lto(&libs, "b.o", 55),
+            mk_lto(&libs, "c.o", 50),
+            mk_lto(&libs, "d.o", 45),
+        ];
+
+        assert_eq!(store.auto_gc_with_incr(None, Some(Duration::from_secs(14 * DAY)), None).unwrap(), AutoGc::Collected);
+        assert_eq!(rel.iter().map(|p| p.exists()).collect::<Vec<_>>(), [false, false, true, true, true]);
+        assert!(dbg.iter().all(|p| p.exists()));
+        assert_eq!(lto_o.iter().map(|p| p.exists()).collect::<Vec<_>>(), [false, false, true, true, true]);
+        assert!(!lto_drop.exists());
+        assert!(lib_o.iter().all(|p| p.exists()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_manifests_compress_with_zstd_and_survive_gc_while_referenced() {
+        let dir = test_dir("direct-zstd-gc");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let k1 = "a".repeat(64);
+        let k2 = "b".repeat(64);
+        let dk_live = "c".repeat(64);
+        let dk_dead = "d".repeat(64);
+        put(&store, &dir, &k1, &k2, "object", b"obj-bytes");
+
+        let mut body = format!("forge-direct\t4\nentry\nobj\t{k1}\nobj_shared\t1\n");
+        for i in 0..200 {
+            body.push_str(&format!("abs\tC:/msys64/mingw64/include/very/long/repeated/path/header_{i}.h\n"));
+        }
+        body.push_str("end\n");
+        store.write_direct(&dk_live, &body).unwrap();
+        let dead_body = body.replace(&k1, &"e".repeat(64));
+        store.write_direct(&dk_dead, &dead_body).unwrap();
+
+        let on_disk = fs::read(store.direct_path(&dk_live)).unwrap();
+        assert!(on_disk.starts_with(DIRECT_ZSTD_MAGIC));
+        assert!(on_disk.len() < body.len() / 4, "expected strong direct-manifest compression, got {} vs {}", on_disk.len(), body.len());
+        assert_eq!(store.read_direct(&dk_live, 512 * 1024).as_deref(), Some(body.as_str()));
+
+        // GC must keep the compressed manifest pointing to the live unit and sweep the orphan.
+        store.gc(&GcOpts { older_than: Some(Duration::from_secs(30 * DAY)), max_bytes: None, all: false }).unwrap();
+        assert_eq!(store.read_direct(&dk_live, 512 * 1024).as_deref(), Some(body.as_str()));
+        assert!(store.read_direct(&dk_dead, 512 * 1024).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Above `store.max_size`, old versions of a final link go before
     /// anything else, and are not compressed first.
     #[test]
@@ -13333,6 +13532,7 @@ mod tests {
             created: now_secs(),
             compile_ms: 15,
             final_link: false,
+            artifact_id: None,
             inputs: vec![("src/lib.rs".into(), hash::hex_of(b"src"))],
             env: vec![],
             outputs: vec![Output { rel: rel.to_string(), sha: sha.clone(), size: content.len() as u64, exec: false }],
@@ -13478,6 +13678,7 @@ mod tests {
             created: now_secs(),
             compile_ms: 10,
             final_link: false,
+            artifact_id: None,
             inputs: vec![],
             env: vec![],
             outputs: vec![Output { rel: "libcow.rlib".into(), sha: sha_cow.clone(), size: cow_data.len() as u64, exec: false }],

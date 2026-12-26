@@ -10833,6 +10833,22 @@ fn ensure_rforge_alias(bin_dir: &Path, #[allow(unused_variables)] bin: &Path, #[
         if current_exe.canonicalize().is_ok_and(|a| alias.canonicalize().is_ok_and(|b| a == b)) {
             return Ok(());
         }
+        // Already hardlinked to `bin` on the same NTFS volume: nothing to do.
+        if let (Some(src_id), Some(dst_id)) = (store::FileIdentity::from_path(bin), store::FileIdentity::from_path(&alias))
+            && src_id.dev == dst_id.dev
+            && src_id.ino == dst_id.ino
+        {
+            return Ok(());
+        }
+        // Stage a hardlink beside `alias` and atomically rename over it to
+        // avoid keeping a second ~43 MB copy of `forge.exe` on NTFS. Fall
+        // back to copying on filesystems without hardlink support.
+        let tmp = store::temp_sibling(&alias);
+        let linked = fs::hard_link(bin, &tmp).and_then(|()| fs::rename(&tmp, &alias));
+        if linked.is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp);
         install_binary(bin, &alias)
     }
 }

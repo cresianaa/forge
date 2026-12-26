@@ -12,6 +12,9 @@ const MAX_PACKED: usize = 256 << 20;
 // Dependency key, root key and trailing checksum.
 const ENVELOPE: usize = 3 * 32;
 const STREAM_BUF_BYTES: usize = 64 << 10;
+/// Magic header for zstd-compressed pruned snapshots:
+/// `[8B magic][zstd-1 stream of (key || roots || blocks...)][32B BLAKE3(payload)]`.
+const PRUNED_ZSTD_MAGIC: &[u8; 8] = b"FPRZ0001";
 
 pub(super) struct Snapshot {
     pub(super) roots: Digest,
@@ -66,15 +69,34 @@ impl Location {
     pub(super) fn read(&self, count: usize) -> Option<Snapshot> {
         let file = std::fs::File::open(&self.path).ok()?;
         let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-        if !(ENVELOPE..=MAX_PACKED).contains(&len) {
+        if len < ENVELOPE || len > MAX_PACKED + 64 {
             return None;
         }
-        let mut bytes = Vec::with_capacity(len);
-        file.take(len as u64).read_to_end(&mut bytes).ok()?;
-        let (payload, digest) = bytes.split_at_checked(len - 32)?;
-        if blake3::hash(payload).as_bytes() != digest {
-            return None;
-        }
+        let mut raw = Vec::with_capacity(len);
+        file.take(len as u64).read_to_end(&mut raw).ok()?;
+        let bytes = if let Some(rest) = raw.strip_prefix(PRUNED_ZSTD_MAGIC) {
+            let body_len = rest.len().checked_sub(32)?;
+            let (compressed, digest) = rest.split_at(body_len);
+            let mut decoder = zstd::stream::read::Decoder::new(compressed).ok()?;
+            decoder.window_log_max(super::ZSTD_WINDOW_LOG_MAX).ok()?;
+            let mut payload = Vec::new();
+            decoder.take((MAX_PACKED - 32) as u64 + 1).read_to_end(&mut payload).ok()?;
+            if payload.len() > MAX_PACKED - 32 || blake3::hash(&payload).as_bytes() != digest {
+                return None;
+            }
+            payload
+        } else {
+            if len > MAX_PACKED {
+                return None;
+            }
+            let (payload, digest) = raw.split_at_checked(len - 32)?;
+            if blake3::hash(payload).as_bytes() != digest {
+                return None;
+            }
+            raw.truncate(len - 32);
+            raw
+        };
+        let payload = bytes.as_slice();
         let (key, rest) = payload.split_first_chunk::<32>()?;
         if *key != self.key {
             return None;
@@ -140,7 +162,7 @@ struct TempWriter {
     target: PathBuf,
     hint: PathBuf,
     tmp: PathBuf,
-    file: Option<BufWriter<std::fs::File>>,
+    file: Option<zstd::stream::write::Encoder<'static, BufWriter<std::fs::File>>>,
     hasher: blake3::Hasher,
     payload_len: usize,
     max_payload: usize,
@@ -157,11 +179,24 @@ impl TempWriter {
         };
         std::fs::create_dir_all(parent)?;
         let (tmp, file) = create_unique_temp(&loc.path)?;
+        let mut buf = BufWriter::with_capacity(STREAM_BUF_BYTES, file);
+        if let Err(err) = buf.write_all(PRUNED_ZSTD_MAGIC) {
+            drop(buf);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        let encoder = match zstd::stream::write::Encoder::new(buf, super::ZSTD_OBJECT_LEVEL) {
+            Ok(enc) => enc,
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
+        };
         let mut writer = Self {
             target: loc.path.clone(),
             hint: loc.hint.clone(),
             tmp,
-            file: Some(BufWriter::with_capacity(STREAM_BUF_BYTES, file)),
+            file: Some(encoder),
             hasher: blake3::Hasher::new(),
             payload_len: 0,
             max_payload: max_packed - 32,
@@ -210,10 +245,11 @@ impl TempWriter {
     }
 
     fn finish(mut self) -> std::io::Result<()> {
-        let Some(mut file) = self.file.take() else {
+        let Some(encoder) = self.file.take() else {
             return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "snapshot writer closed"));
         };
         let digest = self.hasher.finalize();
+        let mut file = encoder.finish()?;
         file.write_all(digest.as_bytes())?;
         let inner = file.into_inner().map_err(std::io::IntoInnerError::into_error)?;
         drop(inner);
@@ -516,8 +552,12 @@ mod tests {
             payload.extend_from_slice(block);
         }
         let digest = blake3::hash(&payload);
-        payload.extend_from_slice(digest.as_bytes());
-        payload
+        let mut out = PRUNED_ZSTD_MAGIC.to_vec();
+        let mut enc = zstd::stream::write::Encoder::new(&mut out, super::super::ZSTD_OBJECT_LEVEL).unwrap();
+        enc.write_all(&payload).unwrap();
+        enc.finish().unwrap();
+        out.extend_from_slice(digest.as_bytes());
+        out
     }
 
     fn list_dir(dir: &Path) -> Vec<PathBuf> {

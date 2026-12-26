@@ -874,10 +874,22 @@ fn own_provenance(name: &str, bytes: &[u8]) -> Option<Provenance> {
     })
 }
 
+/// The version prefix for scanner-versioned `.impure-macro` unit records (`3:<judge>\t`).
+fn impure_macro_prefix() -> &'static str {
+    static PREFIX: OnceLock<String> = OnceLock::new();
+    PREFIX.get_or_init(|| format!("3:{}\t", macro_traits::judge_id()))
+}
+
+/// The version prefix for scanner-versioned `.impure-macro` direct dylib scans (`4:<judge>\t`).
+fn dylib_scan_prefix() -> &'static str {
+    static PREFIX: OnceLock<String> = OnceLock::new();
+    PREFIX.get_or_init(|| format!("4:{}\t", macro_traits::judge_id()))
+}
+
 /// The flag of `artifact`'s impure-macro record, as just written.
 fn recorded_impure_flag(artifact: &Path) -> Option<bool> {
     let text = fs::read_to_string(impure_macro_file(artifact)).ok()?;
-    match text.strip_prefix("2\t")?.split('\t').next()? {
+    match text.strip_prefix(impure_macro_prefix())?.split('\t').next()? {
         "1" => Some(true),
         "0" => Some(false),
         _ => None,
@@ -1612,6 +1624,18 @@ impl<'a> Invocation<'a> {
         files.sort_unstable();
         files.dedup();
         files.iter().any(|p| dylib_reads_manifest(p))
+    }
+
+    /// Cargo's `-C metadata=<hash>` identifier when present and safe for a
+    /// manifest field.
+    fn cargo_metadata_id(&self) -> Option<String> {
+        self.hashed.iter().rev().find_map(|&(flag, value)| {
+            matches!(flag, "-C" | "--codegen")
+                .then_some(value)
+                .and_then(|v| v.strip_prefix("metadata="))
+                .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+                .map(str::to_owned)
+        })
     }
 
     /// Can this unit load an impure proc-macro (one that uses network/sockets
@@ -4227,12 +4251,12 @@ fn write_proc_macro_marker(artifact: &Path, is_pm: bool, stamp: Option<&str>) {
     }
 }
 
-/// Reads an existing `2\t<flag>\t<sha>` sidecar flag when its recorded SHA
-/// already matches `sha`, avoiding a redundant full-file dylib read when
-/// refreshing stamps after hardlinking.
+/// Reads an existing `3:<judge>\t<flag>\t<sha>` sidecar flag when its recorded
+/// scanner version and SHA already match, avoiding a redundant full-file dylib
+/// read when refreshing stamps after hardlinking.
 fn existing_impure_flag_for_sha(artifact: &Path, sha: &str) -> Option<bool> {
     let text = fs::read_to_string(impure_macro_file(artifact)).ok()?;
-    let rest = text.trim_end().strip_prefix("2\t")?;
+    let rest = text.trim_end().strip_prefix(impure_macro_prefix())?;
     let mut parts = rest.split('\t');
     let flag = match parts.next()? {
         "0" => false,
@@ -4285,9 +4309,10 @@ fn write_impure_macro_with_stamp(
         return;
     }
     let combined = dep.is_verified_impure() || own_impure;
+    let prefix = impure_macro_prefix();
     let record = match stamp {
-        Some(st) => format!("2\t{}\t{sha}\t{st}\n", combined as u8),
-        None => format!("2\t{}\t{sha}\n", combined as u8),
+        Some(st) => format!("{prefix}{}\t{sha}\t{st}\n", combined as u8),
+        None => format!("{prefix}{}\t{sha}\n", combined as u8),
     };
     let _ = write_artifact_record(&impure_macro_file(artifact), &record);
 }
@@ -4321,16 +4346,17 @@ fn write_impure_macro_stamp_only(artifact: &Path, dep: ImpureDep, stamp: Option<
         return;
     }
     let combined = dep.is_verified_impure() || own_impure;
-    let _ = write_artifact_record(&impure_macro_file(artifact), &format!("2\t{}\t-\t{st}\n", combined as u8));
+    let prefix = impure_macro_prefix();
+    let _ = write_artifact_record(&impure_macro_file(artifact), &format!("{prefix}{}\t-\t{st}\n", combined as u8));
 }
 
 /// Reads the verified impure-macro bit recorded by Forge for an extern-able
-/// artifact. Returns `None` when absent or stale so callers fall back
-/// conservatively.
+/// artifact. Returns `None` when absent, stale, or written by a different
+/// scanner version so callers re-scan with the active scanner.
 fn cached_impure_macro(artifact: &Path) -> Option<bool> {
     let started = SystemTime::now();
     let text = fs::read_to_string(impure_macro_file(artifact)).ok()?;
-    let rest = text.trim_end().strip_prefix("2\t")?;
+    let rest = text.trim_end().strip_prefix(impure_macro_prefix())?;
     let mut parts = rest.split('\t');
     let flag = match parts.next()? {
         "0" => false,
@@ -4352,15 +4378,16 @@ fn cached_impure_macro(artifact: &Path) -> Option<bool> {
 }
 
 /// Classifies a dylib via static binary inspection, caching the result
-/// alongside `.forge-ids`. Returns `DylibScan::Other` (uncached) on transient
-/// read errors such as `ENOENT` so missing files never falsely flag a unit as
-/// impure.
+/// alongside `.forge-ids` (keyed by the current scanner judgement version)
+/// and reusing `$FORGE_HOME/cache/macro-scan` on Windows. Returns
+/// `DylibScan::Other` (uncached) on transient read errors such as `ENOENT`
+/// so missing files never falsely flag a unit as impure.
 fn scan_dylib_cached(path: &Path) -> DylibScan {
     let started = SystemTime::now();
     let cache = impure_macro_file(path);
     if let Ok(text) = fs::read_to_string(&cache) {
         let trimmed = text.trim_end();
-        if let Some(rest) = trimmed.strip_prefix("1\t")
+        if let Some(rest) = trimmed.strip_prefix(dylib_scan_prefix())
             && let Some(cur_stamp) = settled_extern_stamp(path, started)
         {
             let mut parts = rest.split('\t');
@@ -4375,7 +4402,7 @@ fn scan_dylib_cached(path: &Path) -> DylibScan {
                     _ => {}
                 }
             }
-        } else if trimmed.starts_with("2\t")
+        } else if trimmed.starts_with(impure_macro_prefix())
             && let Some(flag) = cached_impure_macro(path)
         {
             if flag {
@@ -4392,16 +4419,20 @@ fn scan_dylib_cached(path: &Path) -> DylibScan {
         return DylibScan::Other;
     };
     let sha = hash::hex_of(&data);
-    let is_pm = crate::macro_scan::is_proc_macro_dylib_bytes(&data);
-    let (scan, code) = if !is_pm {
+    let traits = macro_traits::known(&sha).unwrap_or_else(|| {
+        let traits = Traits::of(&data);
+        macro_traits::remember(&sha, &data, traits);
+        traits
+    });
+    let (scan, code) = if !traits.proc_macro {
         (DylibScan::Other, "0")
-    } else if crate::macro_scan::dylib_is_impure(&data) {
+    } else if traits.impure {
         (DylibScan::Impure, "1")
     } else {
         (DylibScan::Pure, "2")
     };
     if let Some(st) = stamp {
-        let _ = write_artifact_record(&cache, &format!("1\t{code}\t{sha}\t{st}\n"));
+        let _ = write_artifact_record(&cache, &format!("{}{code}\t{sha}\t{st}\n", dylib_scan_prefix()));
     }
     scan
 }
@@ -4598,7 +4629,7 @@ pub(crate) fn is_proc_macro_dylib_fast(path: &Path) -> bool {
             }
         }
         if let Ok(text) = fs::read_to_string(impure_macro_file(path))
-            && let Some(rest) = text.trim_end().strip_prefix("1\t")
+            && let Some(rest) = text.trim_end().strip_prefix(dylib_scan_prefix())
         {
             let mut parts = rest.split('\t');
             if let (Some(code), Some(_sha), Some(recorded_stamp), None) =
@@ -9044,6 +9075,9 @@ struct ReportOutcome {
     /// `(source, module)` of each module whose optimized object and IR
     /// came from the backend's records (`store` or `local`).
     reused: Vec<(String, String)>,
+    /// Filenames of self-contained `.local` records written under
+    /// `v2/lto/libraries/` during this invocation.
+    local_records: Vec<String>,
 }
 
 /// The dylib guard's answer for a unit that can see an impure proc-macro.
@@ -9136,6 +9170,15 @@ fn parse_unit_report(text: &str, token: &str) -> ReportOutcome {
                     out.reused.push((source.to_owned(), module.to_owned()));
                 }
                 _ => strange = true,
+            }
+        } else if let Some(name) = line.strip_prefix("local-record ") {
+            let valid = name
+                .strip_suffix(".local")
+                .is_some_and(|stem| stem.len() == 32 && stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+            if valid {
+                out.local_records.push(name.to_owned());
+            } else {
+                strange = true;
             }
         } else if let Some(rest) = line.strip_prefix("incremental ") {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -10270,6 +10313,13 @@ impl<'a> Unit<'a> {
         let stored_err = stored.as_ref().err().copied();
         let outcome = match stored {
             Ok((method, shared)) => {
+                // A guarded library that passed the dylib guard and entered
+                // `v2/blobs` no longer needs its duplicate `.local` archive.
+                if self.guarded {
+                    for name in &report.local_records {
+                        let _ = self.store.remove_local_lto_record(name);
+                    }
+                }
                 self.store.log_stat("put", bytes, ms, method);
                 session_log(self.ctx, "miss", self.inv, bytes, ms, if shared { "stored" } else { "stored for this checkout only" });
                 if shared { store::InflightOutcome::Shared } else { store::InflightOutcome::Unshareable }
@@ -10534,14 +10584,20 @@ impl<'a> Unit<'a> {
                 Err(e) => log_pack_skipped(self.ctx, self.inv, &format!("cannot publish incremental pack: {e}")),
             }
         }
+        let final_link = self.inv.links_final_artifact();
+        let out_entries: Vec<Output> = outputs.into_iter().map(|(_, o, _, _)| o).collect();
+        let artifact_id = (final_link && !out_entries.is_empty() && !out_entries.iter().all(|o| store::has_cargo_hash(&o.rel)))
+            .then(|| self.inv.cargo_metadata_id())
+            .flatten();
         let m = Manifest {
             crate_name: self.inv.crate_name.to_owned(),
             created: store::now_secs(),
             compile_ms: ms,
-            final_link: self.inv.links_final_artifact(),
+            final_link,
+            artifact_id,
             inputs,
             env,
-            outputs: outputs.into_iter().map(|(_, o, _, _)| o).collect(),
+            outputs: out_entries,
             part,
             depinfo: Some((dep_name, self.store.ingest_replay(dep.as_bytes()).map_err(io)?)),
             stderr: self.store.ingest_replay(stderr.as_bytes()).map_err(io)?,
@@ -23101,7 +23157,46 @@ mod tests {
             let mr_text = fs::read_to_string(manifest_reader_file(art)).unwrap();
             assert!(mr_text.starts_with("2\t0\t-\t"), "expected stamp-only manifest-reader for {}, got {mr_text:?}", art.display());
             let imp_text = fs::read_to_string(impure_macro_file(art)).unwrap();
-            assert!(imp_text.starts_with("2\t0\t-\t"), "expected stamp-only impure-macro for {}, got {imp_text:?}", art.display());
+            assert!(
+                imp_text.starts_with(&format!("{}0\t-\t", impure_macro_prefix())),
+                "expected stamp-only impure-macro for {}, got {imp_text:?}",
+                art.display()
+            );
         }
+    }
+
+    #[test]
+    fn stale_unversioned_impure_macro_records_are_ignored_and_rescanned() {
+        let dir = store::test_dir("stale-impure-macro-version");
+        let dll = dir.join("pure_mac.dll");
+        fs::write(&dll, b"code __rustc_proc_macro_decls_2222__ pure macro").unwrap();
+        let sha = hash::hex_of(&fs::read(&dll).unwrap());
+        let stamp = extern_stamp_path(&dll).unwrap();
+        // Legacy format `2\t1\t...` (before scanner versioning) must be ignored.
+        write_artifact_record(&impure_macro_file(&dll), &format!("2\t1\t{sha}\t{stamp}\n")).unwrap();
+        assert_eq!(cached_impure_macro(&dll), None);
+        assert_eq!(scan_dylib_cached(&dll), DylibScan::Pure);
+        // Wrong scanner judgement hash must also be ignored.
+        write_artifact_record(&impure_macro_file(&dll), &format!("3:0000000000000000\t1\t{sha}\t{stamp}\n")).unwrap();
+        assert_eq!(cached_impure_macro(&dll), None);
+        // Once written with the active scanner version, it is trusted.
+        write_impure_macro_with_stamp(&dll, ImpureDep::Clean, &sha, Some(&stamp), None);
+        assert_eq!(cached_impure_macro(&dll), Some(false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_unit_report_accepts_local_record_and_rejects_bad_names() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let name = "8f966f2fc470a410cdab893dce4eb45a.local";
+        let text = format!("armed {token}\nlocal-record {name}\nclean {token}\n");
+        let parsed = parse_unit_report(&text, token);
+        assert_eq!(parsed.guard, GuardVerdict::Clean);
+        assert_eq!(parsed.local_records, vec![name.to_owned()]);
+
+        let bad = format!("armed {token}\nlocal-record ../evil.local\nclean {token}\n");
+        let parsed_bad = parse_unit_report(&bad, token);
+        assert_eq!(parsed_bad.guard, GuardVerdict::Unproven);
+        assert!(parsed_bad.local_records.is_empty());
     }
 }
