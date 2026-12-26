@@ -3677,11 +3677,7 @@ fn compiler_info(compiler: &Path) -> Option<CompilerInfo> {
     if cfg!(windows) && about.lines().any(|l| l.starts_with("Target: ") && ["cygwin", "msys"].iter().any(|name| l.contains(name))) {
         return None;
     }
-    for line in about.lines() {
-        if let Some(file) = line.strip_prefix("Configuration file: ") {
-            h.field(fs::read(file).ok()?);
-        }
-    }
+    hash_driver_files(&about, &mut h)?;
     if cfg!(not(target_os = "macos")) {
         // gcc's compilers and assembler are separate programs.
         for program in ["cc1", "cc1plus", "as"] {
@@ -3705,6 +3701,43 @@ fn compiler_info(compiler: &Path) -> Option<CompilerInfo> {
         );
     }
     Some(CompilerInfo { identity, file_prefix_map, date_time_warning, gnu })
+}
+
+/// Hashes the files a driver says it took options from: the `specs` of gcc,
+/// which names each one it reads, and the configuration of clang, which does
+/// not name those that one includes.
+fn hash_driver_files(about: &str, hash: &mut Hasher) -> Option<()> {
+    for line in about.lines() {
+        if let Some(file) = line.strip_prefix("Reading specs from ") {
+            hash.field(fs::read(file).ok()?);
+        } else if let Some(file) = line.strip_prefix("Configuration file: ") {
+            hash_clang_config(Path::new(file), hash, 0)?;
+        }
+    }
+    Some(())
+}
+
+/// A configuration file of clang and those it includes with `@file`, which
+/// are relative to it. `None` where that is not plain to see.
+fn hash_clang_config(file: &Path, hash: &mut Hasher, depth: usize) -> Option<()> {
+    const MAX_DEPTH: usize = 8;
+    let text = fs::read(file).ok()?;
+    hash.field(&text);
+    if !text.contains(&b'@') {
+        return Some(());
+    }
+    let dir = file.parent()?;
+    for line in std::str::from_utf8(&text).ok()?.lines().filter(|line| !line.trim_start().starts_with('#')) {
+        for word in line.split_whitespace().filter(|word| word.contains('@')) {
+            if word.contains(['"', '\'', '\\']) || depth == MAX_DEPTH {
+                return None;
+            }
+            if let Some(included) = word.strip_prefix('@') {
+                hash_clang_config(&dir.join(included.replace("<CFGDIR>", dir.to_str()?)), hash, depth + 1)?;
+            }
+        }
+    }
+    Some(())
 }
 
 fn hash_compiler_helper(found: Option<PathBuf>, hash: &mut Hasher) -> Option<()> {
@@ -3824,6 +3857,38 @@ mod tests {
         for text in ["", ".", "b", "cbin", ".includ", "include", ".long 1\n.ascii \"bin\"\n", "int combine;"] {
             assert!(!opaque_source(text.as_bytes()), "{text}");
         }
+    }
+
+    #[test]
+    fn the_files_of_a_driver_are_part_of_it() {
+        let dir = crate::store::test_dir("native-driver-files");
+        let hashed = |about: &str| {
+            let mut hash = Hasher::derive_key("forge store v3 native driver files test");
+            hash_driver_files(about, &mut hash).map(|()| hash.hex())
+        };
+        let write = |name: &str, text: &str| fs::write(dir.join(name), text).unwrap();
+        let specs = format!("Reading specs from {}\nTarget: x\n", dir.join("specs").display());
+        assert!(hashed(&specs).is_none(), "one that cannot be read");
+        write("specs", "*cpp:\n-DX=1\n");
+        let first = hashed(&specs).unwrap();
+        write("specs", "*cpp:\n-DX=2\n");
+        assert_ne!(hashed(&specs).unwrap(), first);
+
+        // clang names the first of these only.
+        let config = format!("Configuration file: {}\n", dir.join("a.cfg").display());
+        fs::create_dir(dir.join("sub")).unwrap();
+        write("a.cfg", "# not @this\n-DMAIL=a@b @sub/b.cfg\n");
+        write("sub/b.cfg", "-O2\n @<CFGDIR>/c.cfg");
+        assert!(hashed(&config).is_none(), "c.cfg is not there");
+        write("sub/c.cfg", "-DX=1\n");
+        let first = hashed(&config).unwrap();
+        write("sub/c.cfg", "-DX=2\n");
+        assert_ne!(hashed(&config).unwrap(), first);
+        for text in ["'@sub/b.cfg'", "\\@sub/b.cfg", "@a.cfg"] {
+            write("a.cfg", text);
+            assert!(hashed(&config).is_none(), "{text}");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

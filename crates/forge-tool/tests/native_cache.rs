@@ -109,6 +109,8 @@ impl Fixture {
                  const char *base = strrchr(argv[0], '/'); base = base ? base + 1 : argv[0];\n\
                  const char *real = !strcmp(base, \"c++\") ? \"/usr/bin/c++\" : \"/usr/bin/cc\";\n\
                  const char *kind = \"other\";\n\
+                 const char *specs = getenv(\"FORGE_TEST_SPECS\");\n\
+                 if (specs && argc == 2 && !strcmp(argv[1], \"-v\")) fprintf(stderr, \"Reading specs from %s\\n\", specs);\n\
                  for (int i = 1; i < argc; i++) {{ if (!strcmp(argv[i], \"-E\")) kind = \"preprocess\"; if (!strcmp(argv[i], \"-c\")) kind = \"compile\"; }}\n\
                  FILE *f = fopen(\"{}\", \"a\"); fprintf(f, \"%s\\n\", kind); fclose(f);\n\
                  FILE *a = fopen(\"{}\", \"a\");\n\
@@ -223,6 +225,8 @@ fn windows_counter(dir: &Path, reject: &str) -> String {
          const char *base = argv[0]; for (const char *p = base; *p; p++) if (*p == '/' || *p == '\\\\') base = p + 1;\n\
          const char *real = !strncmp(base, \"c++\", 3) ? \"{cxx}\" : \"{cc}\";\n\
          const char *kind = \"other\";\n\
+         const char *specs = getenv(\"FORGE_TEST_SPECS\");\n\
+         if (specs && argc == 2 && !strcmp(argv[1], \"-v\")) fprintf(stderr, \"Reading specs from %s\\n\", specs);\n\
          for (int i = 1; i < argc; i++) {{ if (!strcmp(argv[i], \"-E\")) kind = \"preprocess\"; if (!strcmp(argv[i], \"-c\")) kind = \"compile\"; }}\n\
          FILE *f = fopen(\"{runs}\", \"a\"); fprintf(f, \"%s\\n\", kind); fclose(f);\n\
          char *rest = GetCommandLineA(); int quoted = 0;\n\
@@ -1186,6 +1190,23 @@ fn files_the_assembler_reads_are_never_missed() {
         assert_eq!(build("A"), first);
         assert_ne!(build("B"), first, "{source}");
     }
+}
+
+#[test]
+fn another_specs_file_is_another_compiler() {
+    let f = Fixture::new("specs");
+    f.write("a.c", "int a(void) { return 1; }\n");
+    let specs = f.dir.join("specs");
+    // Each is a build of its own.
+    let build = |session: &str, text: &str| {
+        fs::write(&specs, text).unwrap();
+        let env = [("FORGE_TEST_SPECS", specs.as_path()), ("__FORGE_SESSION", &f.dir.join(session))];
+        assert!(f.cc(&["-c", "a.c", "-o", "a.o"], &env).status.success());
+        f.compilations()
+    };
+    assert_eq!(build("one", "*cc1:\n-O1\n"), 1);
+    assert_eq!(build("two", "*cc1:\n-O1\n"), 1);
+    assert_eq!(build("three", "*cc1:\n-O2\n"), 2);
 }
 
 /// Builds a minimal Clang binary header map (`.hmap` magic `0x686D6170`) mapping
