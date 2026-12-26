@@ -17,6 +17,7 @@ memchr = { version = "2", default-features = false }
 # What a GNU-linked Windows proc-macro can reach (`pe_reach.rs`).
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info"] }
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+object = { workspace = true, features = ["archive", "read_core", "unaligned"] }
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 object_store = { version = "0.14", default-features = false, features = ["aws"] }
 tokio = { version = "1", default-features = false, features = ["rt", "time", "net", "io-util"] }
