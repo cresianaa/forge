@@ -122,7 +122,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -4069,12 +4069,20 @@ fn proc_macro_marker_file(artifact: &Path) -> PathBuf {
     artifact.parent().unwrap_or(Path::new(".")).join(".forge-ids").join(name)
 }
 
+/// Where [`Seen::sha`] keeps the digest of a large artifact.
+fn digest_file(artifact: &Path) -> PathBuf {
+    let mut name = artifact.file_name().unwrap_or_default().to_os_string();
+    name.push(".digest");
+    artifact.parent().unwrap_or(Path::new(".")).join(".forge-ids").join(name)
+}
+
 fn retire_artifact_records(artifact: &Path) {
     let _ = fs::remove_file(id_file(artifact));
     let _ = fs::remove_file(manifest_reader_file(artifact));
     let _ = fs::remove_file(impure_macro_file(artifact));
     let _ = fs::remove_file(impure_why_file(artifact));
     let _ = fs::remove_file(proc_macro_marker_file(artifact));
+    let _ = fs::remove_file(digest_file(artifact));
     let _ = fs::remove_file(crate::dev_dylib::graph_file(artifact));
 }
 
@@ -4196,12 +4204,11 @@ fn cached_manifest_reader(artifact: &Path) -> Option<bool> {
     if parts.next().is_some() {
         return None;
     }
-    if let Some(recorded_stamp) = recorded_stamp
-        && settled_extern_stamp(artifact, started).as_deref() == Some(recorded_stamp)
-    {
+    let seen = Seen::at(artifact, started);
+    if recorded_stamp.is_some_and(|stamp| seen.has_stamp(stamp)) {
         return Some(flag);
     }
-    if recorded_sha != "-" && file_sha(artifact).as_deref() == Some(recorded_sha) {
+    if recorded_sha != "-" && seen.sha().as_deref() == Some(recorded_sha) {
         return Some(flag);
     }
     None
@@ -4335,13 +4342,9 @@ fn cached_impure_macro(artifact: &Path) -> Option<bool> {
     if parts.next().is_some() {
         return None;
     }
-    let verified = if let Some(recorded_stamp) = recorded_stamp
-        && settled_extern_stamp(artifact, started).as_deref() == Some(recorded_stamp)
-    {
-        true
-    } else {
-        recorded_sha != "-" && file_sha(artifact).as_deref() == Some(recorded_sha)
-    };
+    let seen = Seen::at(artifact, started);
+    let verified = recorded_stamp.is_some_and(|stamp| seen.has_stamp(stamp))
+        || recorded_sha != "-" && seen.sha().as_deref() == Some(recorded_sha);
     if !verified {
         return None;
     }
@@ -4907,18 +4910,87 @@ fn log_hash_stats(ctx: &Ctx, inv: &Invocation, output_hashes: usize, extern_hash
     }
 }
 
+/// The digests of `--extern` files this process has read, and which file each
+/// path was then.
+static EXTERN_DIGESTS: Mutex<BTreeMap<PathBuf, (store::FileIdentity, String)>> = Mutex::new(BTreeMap::new());
+
+/// Reading a file of this size and hashing it costs more than reading and
+/// writing the record of its digest ([`digest_file`]).
+const MIN_DIGEST_RECORD: u64 = 2 << 20;
+
+/// An `--extern` file as found at the time `at`, before anything is concluded
+/// from it.
+struct Seen<'a> {
+    artifact: &'a Path,
+    at: SystemTime,
+    identity: Option<store::FileIdentity>,
+}
+
+impl<'a> Seen<'a> {
+    fn at(artifact: &'a Path, at: SystemTime) -> Self {
+        Seen { artifact, at, identity: store::FileIdentity::from_path(artifact) }
+    }
+
+    /// Is it still the file a record names by its stamp, with no later write
+    /// that the stamp could miss ([`settled_extern_stamp`])?
+    fn has_stamp(&self, stamp: &str) -> bool {
+        self.identity.is_some_and(|id| id.settled(self.at) && id.stamp_string() == stamp)
+    }
+
+    /// The digest of its bytes. A unit asks up to three times about a file
+    /// whose stamp is not the recorded one: in `cargo check` and `clippy`
+    /// builds that is every `.rmeta`, whose time Cargo sets back once the
+    /// wrapper is done. The bytes are read again only if they may have
+    /// changed: the digest of a file that had settled before it was read
+    /// holds for as long as the path has that identity. On Windows, that of a
+    /// large file is also recorded next to it, for the next unit that asks.
+    fn sha(&self) -> Option<String> {
+        let digests = || EXTERN_DIGESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((identity, sha)) = digests().get(self.artifact)
+            && self.identity == Some(*identity)
+        {
+            return Some(sha.clone());
+        }
+        let settled = self.identity.filter(|id| id.settled(self.at));
+        let record = settled
+            .filter(|id| cfg!(windows) && id.len >= MIN_DIGEST_RECORD)
+            .map(|id| (digest_file(self.artifact), format!("\t{}\n", id.stamp_string())));
+        if let (Some(identity), Some((file, stamp))) = (settled, &record)
+            && let Ok(text) = fs::read_to_string(file)
+            && let Some(sha) = text.strip_prefix("1\t").and_then(|rest| rest.strip_suffix(stamp.as_str())).filter(|sha| store::valid_blob_id(sha))
+        {
+            digests().insert(self.artifact.to_owned(), (identity, sha.to_owned()));
+            return Some(sha.to_owned());
+        }
+        let sha = file_sha(self.artifact)?;
+        if let Some(identity) = settled
+            && store::FileIdentity::from_path(self.artifact) == Some(identity)
+        {
+            // Not where Forge keeps no records: someone else's directory.
+            if let Some((file, stamp)) = record
+                && file.parent().is_some_and(Path::is_dir)
+            {
+                let _ = write_artifact_record(&file, &format!("1\t{sha}{stamp}"));
+            }
+            digests().insert(self.artifact.to_owned(), (identity, sha.clone()));
+        }
+        Some(sha)
+    }
+}
+
 /// The identity of a file passed as `--extern`, and whether it covers the
 /// object code of everything below it.
 pub(crate) fn extern_id(artifact: &Path) -> (String, bool) {
     let started = SystemTime::now();
     let id_text = fs::read_to_string(id_file(artifact)).ok();
+    let seen = Seen::at(artifact, started);
     if let Some(text) = id_text.as_deref() {
         let trimmed = text.trim_end();
         if let Some(rest) = trimmed.strip_prefix("3\t") {
             let mut parts = rest.split('\t');
             if let (Some(recorded), Some(k1), Some(complete), Some(recorded_stamp), None) =
                 (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
-                && settled_extern_stamp(artifact, started).as_deref() == Some(recorded_stamp)
+                && seen.has_stamp(recorded_stamp)
             {
                 return (unit_id(k1, recorded), complete == "1");
             }
@@ -4926,12 +4998,12 @@ pub(crate) fn extern_id(artifact: &Path) -> (String, bool) {
             // Producer took the warm-incremental fast lane and skipped K1 + output
             // BLAKE3 hashing; hash on demand for this cacheable consumer.
             EXTERN_HASH_COUNT.with(|c| c.set(c.get() + 1));
-            let Some(sha) = file_sha(artifact) else { return ("missing".into(), false) };
+            let Some(sha) = seen.sha() else { return ("missing".into(), false) };
             return (format!("raw:{sha}"), false);
         }
     }
     EXTERN_HASH_COUNT.with(|c| c.set(c.get() + 1));
-    let Some(sha) = file_sha(artifact) else { return ("missing".into(), false) };
+    let Some(sha) = seen.sha() else { return ("missing".into(), false) };
     if let Some(text) = id_text.as_deref()
         && let Some(rest) = text.trim_end().strip_prefix("3\t").or_else(|| text.trim_end().strip_prefix("2\t"))
     {
@@ -15895,6 +15967,101 @@ mod tests {
             }
         }
         assert!(target_units > 0);
+    }
+
+    /// The bytes of an extern whose stamp says nothing are read once, and
+    /// again after any change, also one that keeps its length and time.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn an_extern_is_hashed_again_only_when_it_may_have_changed() {
+        let f = Fixture::new("extern-seen");
+        let dep = Path::new(&f.paths.out_dir).join("libdep-1.rmeta");
+        let sha = |at| Seen::at(&dep, at).sha().unwrap();
+        let remembered = || EXTERN_DIGESTS.lock().unwrap().get(&dep).cloned();
+        fs::write(&dep, b"one").unwrap();
+        // Just written: another write could leave the same identity.
+        let written = store::FileIdentity::from_path(&dep).unwrap();
+        let just_now = UNIX_EPOCH + std::time::Duration::new(written.ctime as u64, written.ctime_nsec as u32);
+        assert_eq!(sha(just_now), hash::hex_of(b"one"));
+        assert_eq!(remembered(), None);
+
+        let later = SystemTime::now() + std::time::Duration::from_secs(5);
+        assert_eq!(sha(later), hash::hex_of(b"one"));
+        assert_eq!(remembered(), Some((written, hash::hex_of(b"one"))));
+        // Not read again, or this would not come back.
+        EXTERN_DIGESTS.lock().unwrap().insert(dep.clone(), (written, "remembered".into()));
+        assert_eq!(sha(just_now), "remembered");
+        // The recorded digest is compared with the remembered one.
+        write_manifest_reader_with_stamp(&dep, true, "remembered", None, None);
+        write_impure_macro_with_stamp(&dep, ImpureDep::VerifiedImpure, "remembered", None, None);
+        write_id_with_stamp(&dep, "producer", "remembered", true, None);
+        assert_eq!((cached_manifest_reader(&dep), cached_impure_macro(&dep)), (Some(true), Some(true)));
+        assert_eq!(extern_id(&dep), (unit_id("producer", "remembered"), true));
+
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let modified = fs::metadata(&dep).unwrap().modified().unwrap();
+        fs::write(&dep, b"two").unwrap();
+        fs::File::options().write(true).open(&dep).unwrap().set_modified(modified).unwrap();
+        assert_eq!((cached_manifest_reader(&dep), cached_impure_macro(&dep)), (None, None));
+        assert_eq!(extern_id(&dep), (format!("raw:{}", hash::hex_of(b"two")), false));
+        fs::remove_file(&dep).unwrap();
+        assert_eq!(extern_id(&dep), ("missing".into(), false));
+    }
+
+    /// The next unit takes the digest of a large extern from its record, and
+    /// only that of the file as it is now.
+    #[cfg(windows)]
+    #[test]
+    fn a_large_extern_is_hashed_once_for_all_units() {
+        let f = Fixture::new("extern-digest");
+        let dep = Path::new(&f.paths.out_dir).join("libdep-1.rmeta");
+        let record = digest_file(&dep);
+        let later = SystemTime::now() + std::time::Duration::from_secs(5);
+        // What another process, which remembers nothing, finds.
+        let sha = |at| {
+            EXTERN_DIGESTS.lock().unwrap().remove(&dep);
+            Seen::at(&dep, at).sha().unwrap()
+        };
+        let mut bytes = vec![7; MIN_DIGEST_RECORD as usize];
+        fs::write(&dep, &bytes).unwrap();
+        // No directory for records is made, and none is written for a file
+        // that could still change unnoticed.
+        assert_eq!(sha(later), hash::hex_of(&bytes));
+        assert!(!record.parent().unwrap().exists());
+        fs::create_dir(record.parent().unwrap()).unwrap();
+        assert_eq!(sha(UNIX_EPOCH), hash::hex_of(&bytes));
+        assert!(!record.exists());
+        assert_eq!(sha(later), hash::hex_of(&bytes));
+        let text = fs::read_to_string(&record).unwrap();
+        assert_eq!(text, format!("1\t{}\t{}\n", hash::hex_of(&bytes), extern_stamp_path(&dep).unwrap()));
+        assert!(is_artifact_record("/.forge-ids/libdep-1.rmeta.digest", text.as_bytes()));
+
+        // Not read again, or this would not come back.
+        let planted = "d".repeat(64);
+        let plant = |text: &str| fs::write(&record, text).unwrap();
+        plant(&text.replace(&hash::hex_of(&bytes), &planted));
+        assert_eq!(sha(later), planted);
+        assert_eq!(sha(UNIX_EPOCH), hash::hex_of(&bytes));
+        for bad in ["", "1\t", &text[..text.len() - 1], &text.replace(&hash::hex_of(&bytes), "digest"), &text.replacen('1', "2", 1)] {
+            plant(bad);
+            assert_eq!(sha(later), hash::hex_of(&bytes), "{bad:?}");
+        }
+
+        // Another file of the same length and time.
+        let modified = fs::metadata(&dep).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        plant(&text.replace(&hash::hex_of(&bytes), &planted));
+        bytes[0] = 8;
+        fs::write(&dep, &bytes).unwrap();
+        fs::File::options().write(true).open(&dep).unwrap().set_modified(modified).unwrap();
+        assert_eq!(sha(later), hash::hex_of(&bytes));
+        assert!(fs::read_to_string(&record).unwrap().contains(&hash::hex_of(&bytes)));
+        retire_artifact_records(&dep);
+        assert!(!record.exists());
+
+        fs::write(&dep, &bytes[1..]).unwrap();
+        assert_eq!(sha(later), hash::hex_of(&bytes[1..]));
+        assert!(!record.exists(), "a small file is read faster than its record is written");
     }
 
     #[test]
