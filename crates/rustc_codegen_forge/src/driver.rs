@@ -1074,7 +1074,7 @@ fn whole_program_cache(module: &ForgeModule, name: &str) -> Option<(PathBuf, Pat
 fn whole_program_key(module: &ForgeModule, name: &str, cache_id: &[u8], lto: &[u8]) -> Option<String> {
     let crate::lto::Role::Link { localize_statics, exports, .. } = module.lto else { return None };
     let mut k = crate::lto::Key::new();
-    k.field(b"forge-whole-program 1");
+    k.field(b"forge-whole-program 2");
     k.field(cache_id);
     k.field(lto);
     k.field(name.as_bytes());
@@ -1086,6 +1086,7 @@ fn whole_program_key(module: &ForgeModule, name: &str, cache_id: &[u8], lto: &[u
     let o = &module.opts;
     k.field(&[o.relocatable_jump_tables as u8]);
     k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy, o.tls, o.static_reloc, o.no_unique_section_names, o.fold_identical, o.fast_o0)).as_bytes());
+    k.field(&[o.frame_pointers as u8]);
     crate::lto::key_pgo_into(&o.pgo, &mut k);
     for list in [&module.crate_private, &module.lto_private, &module.asm_syms] {
         k.field(&(list.len() as u64).to_le_bytes());
