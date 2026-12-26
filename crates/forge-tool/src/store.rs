@@ -58,6 +58,9 @@ use crate::hash;
 
 mod chunks;
 mod compact;
+#[cfg(windows)]
+pub(crate) use compact::find_rmeta;
+pub use compact::Part;
 
 /// Active on-disk store layout version (`v2` = BLAKE3 content addressing).
 pub(crate) const STORE_VERSION: &str = "v2";
@@ -1533,7 +1536,7 @@ fn verify_file_stream(file: &mut fs::File, sha: &str, size: u64, buf: &mut Vec<u
 /// both exact length and digest before returning `Ok(())`.
 fn copy_and_verify(
     from: &mut fs::File,
-    to: &mut fs::File,
+    to: &mut impl Write,
     sha: &str,
     size: u64,
     buf: &mut Vec<u8>,
@@ -2556,6 +2559,10 @@ pub struct Manifest {
     /// Environment variables rustc read (`env!`), `None` when unset.
     pub env: Vec<(String, Option<String>)>,
     pub outputs: Vec<Output>,
+    /// The output the store holds only as a part of another one. Written as
+    /// a `part` line in place of its `out` line, so any other manifest reads
+    /// the same as before.
+    pub part: Option<Part>,
     /// Dep-info file name and the blob holding its path-independent text.
     pub depinfo: Option<(String, String)>,
     /// Blobs holding rustc's stderr (path-independent) and stdout.
@@ -2586,7 +2593,11 @@ impl Manifest {
             }
         }
         for o in &self.outputs {
-            writeln!(s, "out\t{}\t{}\t{}\t{}", o.sha, o.size, o.exec as u8, esc(&o.rel)).unwrap();
+            match self.part.as_ref().filter(|p| p.rel == o.rel) {
+                Some(p) => writeln!(s, "part\t{}\t{}\t{}\t{}\t{}\t{}", o.sha, o.size, o.exec as u8, p.of, p.offset, esc(&o.rel)),
+                None => writeln!(s, "out\t{}\t{}\t{}\t{}", o.sha, o.size, o.exec as u8, esc(&o.rel)),
+            }
+            .unwrap();
         }
         if let Some((name, sha)) = &self.depinfo {
             writeln!(s, "dep\t{sha}\t{}", esc(name)).unwrap();
@@ -2623,7 +2634,7 @@ impl Manifest {
                     m.env.push((name, Some(value)));
                 }
                 "unset" => m.env.push((unesc(fields.next()?), None)),
-                "out" => {
+                kind @ ("out" | "part") => {
                     let sha = fields.next()?.to_string();
                     let size = fields.next()?.parse().ok()?;
                     let exec = match fields.next()? {
@@ -2631,7 +2642,14 @@ impl Manifest {
                         "1" => true,
                         _ => return None,
                     };
-                    m.outputs.push(Output { sha, size, exec, rel: unesc(fields.next()?) });
+                    let whole = if kind == "part" { Some((fields.next()?.to_string(), fields.next()?.parse().ok()?)) } else { None };
+                    let rel = unesc(fields.next()?);
+                    if let Some((of, offset)) = whole
+                        && m.part.replace(Part { rel: rel.clone(), of, offset }).is_some()
+                    {
+                        return None;
+                    }
+                    m.outputs.push(Output { sha, size, exec, rel });
                 }
                 "dep" => {
                     let sha = fields.next()?;
@@ -2647,13 +2665,16 @@ impl Manifest {
             }
         }
         (ended && m.outputs.iter().all(|o| valid_blob_id(&o.sha))
+            && m.part.as_ref().is_none_or(|p| p.outputs(&m.outputs).is_some())
             && valid_replay(&m.stderr) && (m.stdout.is_empty() || valid_replay(&m.stdout))
             && m.depinfo.as_ref().is_none_or(|(_, sha)| valid_replay(sha)))
             .then_some(m)
     }
 
     fn into_blob_ids(self) -> Vec<String> {
-        self.outputs.into_iter().map(|o| o.sha)
+        // A part has no blob: it keeps the one its bytes are in.
+        let part = self.part;
+        self.outputs.into_iter().map(|o| part.as_ref().filter(|p| p.rel == o.rel).map_or(o.sha, |p| p.of.clone()))
             .chain(self.depinfo.map(|d| d.1).into_iter().chain([self.stderr, self.stdout]).filter(|s| valid_blob_id(s)))
             .collect()
     }
@@ -5595,7 +5616,7 @@ impl Store {
         blob: &Path,
         sha: &str,
         expected_size: u64,
-        to: &mut fs::File,
+        to: &mut impl Write,
         bytes: &mut Vec<u8>,
     ) -> io::Result<()> {
         let zst = self.compressed_blob_path(sha);
@@ -6705,7 +6726,12 @@ impl Store {
                         Some((sha, hex)) => decode_inline(sha, hex).is_ok(),
                         None => verified_blob_size(r).is_some(),
                     };
-                    let broken = m.outputs.iter().find(|o| verified_blob_size(&o.sha) != Some(o.size)).map(|o| format!("output {} is missing or damaged", o.rel))
+                    let part = m.part.as_ref().and_then(|p| Some((p.outputs(&m.outputs)?, p.offset)));
+                    let output_ok = |o: &Output| match part {
+                        Some(((part, whole), offset)) if part.rel == o.rel => self.verify_part(whole, part, offset).is_ok(),
+                        _ => verified_blob_size(&o.sha) == Some(o.size),
+                    };
+                    let broken = m.outputs.iter().find(|o| !output_ok(o)).map(|o| format!("output {} is missing or damaged", o.rel))
                         .or_else(|| (!replay_ok(&m.stderr) || !replay_ok(&m.stdout)).then(|| "diagnostics are missing or damaged".into()))
                         .or_else(|| m.depinfo.as_ref().filter(|(_, r)| !replay_ok(r)).map(|_| "dep-info is missing or damaged".into()));
                     match broken {
@@ -8701,6 +8727,7 @@ mod tests {
             inputs: vec![("src/a b.rs".into(), hash::hex_of(b"x"))],
             env: vec![("A".into(), Some("tab\there\\n".into())), ("B".into(), None)],
             outputs: vec![Output { rel: name.to_string(), sha, size: content.len() as u64, exec: false }],
+            part: None,
             depinfo: None,
             stderr: store.ingest_bytes(b"warning\n").unwrap(),
             stdout: String::new(),
@@ -12934,6 +12961,7 @@ mod tests {
             inputs: vec![("src/lib.rs".into(), hash::hex_of(b"src"))],
             env: vec![],
             outputs: vec![Output { rel: rel.to_string(), sha: sha.clone(), size: content.len() as u64, exec: false }],
+            part: None,
             depinfo: None,
             stderr: store.ingest_replay(b"").unwrap(),
             stdout: String::new(),
@@ -13078,6 +13106,7 @@ mod tests {
             inputs: vec![],
             env: vec![],
             outputs: vec![Output { rel: "libcow.rlib".into(), sha: sha_cow.clone(), size: cow_data.len() as u64, exec: false }],
+            part: None,
             depinfo: None,
             stderr: store.ingest_replay(b"").unwrap(),
             stdout: String::new(),

@@ -1,9 +1,12 @@
 //! A smaller store on Windows volumes that cannot share blocks (NTFS), where
-//! every output kept raw is a second full copy. An output enters the store as
-//! `<sha>.zst` there, and a hit decodes it straight into the build directory:
-//! no raw copy is written back to the store.
+//! every output kept raw is a second full copy.
 //!
-//! `FORGE_STORE_COMPRESS=0` turns this off for what is stored from then on.
+//! - An output enters the store as `<sha>.zst`, and a hit decodes it straight
+//!   into the build directory: no raw copy is written back to the store.
+//! - A library's `.rmeta` is also inside its `.rlib`, byte for byte. Its
+//!   manifest names that range ([`Part`]) and the store keeps no second copy.
+//!
+//! `FORGE_STORE_COMPRESS=0` turns both off for what is stored from then on.
 //! Where blocks can be shared, and on Unix, nothing changes: a raw blob costs
 //! nothing while a build directory shares it.
 use super::*;
@@ -12,6 +15,28 @@ use super::*;
 /// percent more and takes several times as long.
 #[cfg(windows)]
 const INGEST_ZSTD_LEVEL: i32 = 1;
+
+/// An output with no file of its own in the store: another output of the
+/// same unit holds its bytes. Its digest and length are those of the output
+/// itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    /// Which of the manifest's outputs this is about.
+    pub rel: String,
+    /// The digest of the output that holds the bytes.
+    pub of: String,
+    pub offset: u64,
+}
+
+impl Part {
+    /// The output this is, and the one that holds it with room for the whole
+    /// range. `None` for a part that cannot be right.
+    pub fn outputs<'m>(&self, outputs: &'m [Output]) -> Option<(&'m Output, &'m Output)> {
+        let part = outputs.iter().find(|o| o.rel == self.rel)?;
+        let whole = outputs.iter().find(|o| o.sha == self.of && o.rel != self.rel)?;
+        (self.offset.checked_add(part.size)? <= whole.size).then_some((part, whole))
+    }
+}
 
 /// Whether a file of `raw` bytes is worth keeping as `zst` compressed ones.
 pub(super) fn worth_compressing(raw: u64, zst: u64) -> bool {
@@ -30,6 +55,45 @@ pub(super) fn create_compressed_file(path: &Path) -> io::Result<fs::File> {
     }
     #[cfg(not(windows))]
     create_private_file(path)
+}
+
+/// Where the bytes of `rmeta` are in the archive `rlib`: in its `lib.rmeta`
+/// member, which wraps them in a small object file. `None` when they are not
+/// there, or `rlib` is no archive this can read.
+#[cfg(any(windows, test))]
+pub(crate) fn find_rmeta(rlib: &mut (impl Read + Seek), rmeta: &[u8]) -> io::Result<Option<u64>> {
+    const MAGIC: &[u8; 8] = b"!<arch>\n";
+    const HEADER: usize = 60;
+    let len = rlib.seek(io::SeekFrom::End(0))?;
+    rlib.rewind()?;
+    let mut magic = [0; MAGIC.len()];
+    if rmeta.is_empty() || len < rmeta.len() as u64 {
+        return Ok(None);
+    }
+    rlib.read_exact(&mut magic)?;
+    if &magic != MAGIC {
+        return Ok(None);
+    }
+    let mut at = MAGIC.len() as u64;
+    while at + HEADER as u64 <= len {
+        let mut header = [0; HEADER];
+        rlib.seek(io::SeekFrom::Start(at))?;
+        rlib.read_exact(&mut header)?;
+        let body = at + HEADER as u64;
+        let size = std::str::from_utf8(&header[48..58]).ok().and_then(|s| s.trim_end().parse::<u64>().ok());
+        let Some(size) = size.filter(|size| *size <= len - body) else { return Ok(None) };
+        if header.starts_with(b"lib.rmeta/") {
+            let mut member = Vec::new();
+            rlib.take(size).read_to_end(&mut member)?;
+            let start = &rmeta[..rmeta.len().min(64)];
+            return Ok(memchr::memmem::find_iter(&member, start)
+                .find(|&found| member[found..].starts_with(rmeta))
+                .map(|found| body + found as u64));
+        }
+        // Members start at even offsets.
+        at = body + size + size % 2;
+    }
+    Ok(None)
 }
 
 impl Store {
@@ -115,6 +179,68 @@ impl Store {
         }
         Ok(())
     }
+
+    /// [`Store::stage_output_with_policy`] for an output and the [`Part`] of
+    /// it that is another output, both written in one pass over the stored
+    /// file. Both digests are right, or neither file is there.
+    #[cfg(windows)]
+    pub fn stage_with_part(
+        &self,
+        (whole, whole_dest): (&Output, PathBuf),
+        (part, offset, part_dest): (&Output, u64, PathBuf),
+        bytes: &mut Vec<u8>,
+    ) -> io::Result<(StagedOutput, StagedOutput)> {
+        if !valid_blob_id(&whole.sha) || !valid_blob_id(&part.sha) {
+            return Err(io::Error::other("bad blob name"));
+        }
+        let end = offset.checked_add(part.size).filter(|end| *end <= whole.size)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "a part reaches past the output that holds it"))?;
+        let blob = self.blob_path(&whole.sha);
+        self.check_parent(&blob)?;
+        if self.keeps_compressed(&whole_dest) {
+            self.note_project_volume(&whole_dest);
+        }
+        let (mut whole_staged, whole_file) = StagedOutput::create(whole_dest)?;
+        let (mut part_staged, part_file) = StagedOutput::create(part_dest)?;
+        let mut to = Split { whole: whole_file, part: part_file, range: offset..end, at: 0, hasher: blake3::Hasher::new() };
+        self.stream_blob_to_file(&blob, &whole.sha, whole.size, &mut to, bytes)
+            .and_then(|()| {
+                if to.hasher.finalize().to_hex().as_str() == part.sha {
+                    return Ok(());
+                }
+                Err(io::Error::new(io::ErrorKind::InvalidData, "a part does not match its hash"))
+            })
+            // Quarantines the file only if that one is damaged.
+            .inspect_err(|e| self.on_read_failure(&whole.sha, e))?;
+        whole_staged.finish_copy(to.whole, whole.size)?;
+        part_staged.finish_copy(to.part, part.size)?;
+        Ok((whole_staged, part_staged))
+    }
+
+    /// Whether the stored file of `whole` has the bytes of `part` at
+    /// `offset`. Reads no further than their end: [`Store::verify`] hashes
+    /// the whole file elsewhere.
+    pub(super) fn verify_part(&self, whole: &Output, part: &Output, offset: u64) -> io::Result<()> {
+        let blob = self.blob_path(&whole.sha);
+        self.check_parent(&blob)?;
+        let zst = self.compressed_blob_path(&whole.sha);
+        let mut from = retry_raw_or_compressed(
+            || Ok(Box::new(open_regular(&blob)?) as Box<dyn Read>),
+            || {
+                let mut decoder = zstd::stream::read::Decoder::new(open_regular(&zst)?)?;
+                decoder.window_log_max(MAX_LOCAL_ZSTD_WINDOW_LOG)?;
+                Ok(Box::new(decoder) as Box<dyn Read>)
+            },
+            cfg!(windows),
+        )?;
+        io::copy(&mut from.by_ref().take(offset), &mut io::sink())?;
+        let mut hasher = blake3::Hasher::new();
+        io::copy(&mut from.take(part.size), &mut hasher)?;
+        if hasher.count() != part.size || hasher.finalize().to_hex().as_str() != part.sha {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "a part does not match its hash"));
+        }
+        Ok(())
+    }
 }
 
 /// Compresses `data` into `to`. Returns the file and its length.
@@ -129,5 +255,61 @@ fn compress_bytes(data: &[u8], to: fs::File) -> io::Result<(fs::File, u64)> {
     Ok((to, len))
 }
 
-#[cfg(all(test, windows))]
+/// Writes a file, and `range` of it to a second one, hashing that range.
+#[cfg(windows)]
+struct Split {
+    whole: fs::File,
+    part: fs::File,
+    range: std::ops::Range<u64>,
+    at: u64,
+    hasher: blake3::Hasher,
+}
+
+#[cfg(windows)]
+impl Write for Split {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.whole.write_all(buf)?;
+        let end = self.at + buf.len() as u64;
+        let (from, to) = (self.range.start.max(self.at), self.range.end.min(end));
+        if from < to {
+            let shared = &buf[(from - self.at) as usize..(to - self.at) as usize];
+            self.hasher.update(shared);
+            self.part.write_all(shared)?;
+        }
+        self.at = end;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl StagedOutput {
+    /// A new, empty staging file beside `dest`.
+    fn create(dest: PathBuf) -> io::Result<(Self, fs::File)> {
+        loop {
+            let tmp = temp_sibling(&dest);
+            if tmp == dest {
+                continue;
+            }
+            match with_parent(&tmp, || fs::File::create_new(&tmp)) {
+                Ok(file) => return Ok((Self { tmp, dest, method: Method::Copy, published: false, verified_identity: None }, file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Records which file `to` is, once its bytes are verified.
+    fn finish_copy(&mut self, to: fs::File, size: u64) -> io::Result<()> {
+        touch_file_now(&to)?;
+        drop(to);
+        self.verified_identity = FileIdentity::from_path(&self.tmp).filter(|id| id.len == size);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod tests;

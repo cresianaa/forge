@@ -1599,8 +1599,17 @@ compressing it again only costs time. The digests are those of the plain
 bytes, so one store can hold both kinds, and `gc`, its size budget and
 `store status` count what is on disk.
 
-`FORGE_STORE_COMPRESS=0` stores plain files, as on every other volume.
-Nothing of this applies on Unix or where blocks can be shared.
+A library's `.rmeta` is also in its `.rlib`, byte for byte: the `lib.rmeta`
+member wraps it in a small object file. There the store keeps no file for it.
+The manifest has a `part` line instead of its `out` line: the digest and the
+size of the `.rmeta`, the digest of the `.rlib` and the offset in it. A hit
+writes both files in one pass over the `.rlib` and publishes neither unless
+both digests are right. With an S3 store configured, which knows only whole
+files, both are stored. A Forge that does not know `part` lines reads such a
+manifest as damaged, as with `final-link` above.
+
+`FORGE_STORE_COMPRESS=0` stores plain files, one per output, as on every other
+volume. Nothing of this applies on Unix or where blocks can be shared.
 
 **Security.** Every blob is named by the BLAKE3 digest of its bytes, and every
 manifest records the digest and size of each output, so a hit verifies all

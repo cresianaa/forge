@@ -9288,11 +9288,35 @@ impl<'a> Unit<'a> {
             let _ = has_exec_hardlink_output;
             None
         };
+        // An output the store holds only as a part of another one is staged
+        // with that one, in one pass, and takes its place in the list below.
+        // Only Windows stores name any (see `store/compact.rs`).
+        let part = match m.part.as_ref().map(|p| m.outputs.iter().position(|o| o.rel == p.rel)) {
+            Some(_) if !cfg!(windows) => return Err(io::Error::other("an output stored as a part of another one")),
+            Some(None) => return Err(io::Error::other("a part that is not an output")),
+            Some(at) => at,
+            None => None,
+        };
+        let outputs: Vec<&Output> = m.outputs.iter().enumerate().filter(|(k, _)| Some(*k) != part).map(|(_, o)| o).collect();
+        let staged_part: std::sync::Mutex<Option<store::StagedOutput>> = std::sync::Mutex::new(None);
+        let stage = |o: &Output, scratch: &mut Vec<u8>| -> io::Result<store::StagedOutput> {
+            let dest = self.inv.out_dir.join(&o.rel);
+            #[cfg(windows)]
+            if let (Some(p), Some(at)) = (&m.part, part)
+                && p.of == o.sha
+            {
+                let part = &m.outputs[at];
+                let (whole, part) = self.store.stage_with_part((o, dest), (part, p.offset, self.inv.out_dir.join(&part.rel)), scratch)?;
+                *staged_part.lock().unwrap() = Some(part);
+                return Ok(whole);
+            }
+            self.store.stage_output_with_policy(o, dest, scratch, output_policy(o), dep_max_mtime)
+        };
         // Verify the exact clones or copies before publishing any output.
         let total_size = m.outputs.iter().fold(0u64, |total, o| total.saturating_add(o.size));
         #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut staged = if m.outputs.len() >= 2 && total_size >= 256 * 1024 {
-            let n = m.outputs.len();
+        let mut staged = if outputs.len() >= 2 && total_size >= 256 * 1024 {
+            let n = outputs.len();
             let slots: Vec<std::sync::Mutex<Option<io::Result<store::StagedOutput>>>> =
                 (0..n).map(|_| std::sync::Mutex::new(None)).collect();
             let next = std::sync::atomic::AtomicUsize::new(0);
@@ -9306,9 +9330,7 @@ impl<'a> Unit<'a> {
                             if k >= n {
                                 break;
                             }
-                            let o = &m.outputs[k];
-                            let policy = output_policy(o);
-                            let res = self.store.stage_output_with_policy(o, self.inv.out_dir.join(&o.rel), &mut scratch, policy, dep_max_mtime);
+                            let res = stage(outputs[k], &mut scratch);
                             *slots[k].lock().unwrap() = Some(res);
                         }
                     });
@@ -9318,12 +9340,15 @@ impl<'a> Unit<'a> {
         } else {
             let mut scratch = Vec::new();
             let mut staged = Vec::with_capacity(m.outputs.len());
-            for o in &m.outputs {
-                let policy = output_policy(o);
-                staged.push(self.store.stage_output_with_policy(o, self.inv.out_dir.join(&o.rel), &mut scratch, policy, dep_max_mtime)?);
+            for o in outputs {
+                staged.push(stage(o, &mut scratch)?);
             }
             staged
         };
+        if let Some(at) = part {
+            let staged_part = staged_part.into_inner().unwrap();
+            staged.insert(at, staged_part.ok_or_else(|| io::Error::other("a part of an output that is not in the manifest"))?);
+        }
         #[cfg(unix)]
         if allow_exec_hardlink && allow_cold_mtime && writes_fresh_rmeta {
             let hardlinked_rlib_mtime = m
@@ -10284,8 +10309,16 @@ impl<'a> Unit<'a> {
         let exec_min_mtime = started;
         let loads_mr = self.inv.loads_manifest_reader();
         let loads_impure = self.inv.loads_impure_macro();
+        #[cfg(windows)]
+        let part = self.rmeta_part(&outputs);
+        #[cfg(not(windows))]
+        let part: Option<store::Part> = None;
         let (mut cloned_bytes, mut hardlinked_bytes, mut copied_bytes) = (0u64, 0u64, 0u64);
         for (path, o, data, expected_md) in &mut outputs {
+            if part.as_ref().is_some_and(|p| p.rel == o.rel) {
+                copied_bytes = copied_bytes.saturating_add(o.size);
+                continue;
+            }
             let ingest_policy = if o.exec {
                 if allow_exec_hardlink && self.inv.is_exec_hardlink_eligible_output(o) {
                     store::IngestPolicy::AllowSharedExecHardlink(exec_min_mtime)
@@ -10368,6 +10401,7 @@ impl<'a> Unit<'a> {
             inputs,
             env,
             outputs: outputs.into_iter().map(|(_, o, _, _)| o).collect(),
+            part,
             depinfo: Some((dep_name, self.store.ingest_replay(dep.as_bytes()).map_err(io)?)),
             stderr: self.store.ingest_replay(stderr.as_bytes()).map_err(io)?,
             stdout: if stdout.is_empty() { String::new() } else { self.store.ingest_replay(stdout).map_err(io)? },
@@ -10384,6 +10418,37 @@ impl<'a> Unit<'a> {
         }
         self.upload_s3(&key, &k2, &m);
         Ok((method, shared))
+    }
+
+    /// The `.rmeta` of a library as a part of its `.rlib`, for the store not
+    /// to hold the same bytes twice. `None`: it is stored as a file. Always
+    /// so with an S3 store, which knows only whole files.
+    #[cfg(windows)]
+    fn rmeta_part(&self, outputs: &[(PathBuf, Output, Option<store::HashedBytes>, Option<fs::Metadata>)]) -> Option<store::Part> {
+        let only = |ext: &str| {
+            let mut found = outputs.iter().filter(|(path, o, _, _)| !o.exec && path.extension().is_some_and(|e| e == ext));
+            found.next().filter(|_| found.next().is_none())
+        };
+        let ((rlib_path, rlib, rlib_data, _), (rmeta_path, rmeta, rmeta_data, _)) = (only("rlib")?, only("rmeta")?);
+        if !self.store.keeps_compressed(rlib_path)
+            || rmeta.sha == rlib.sha
+            || !matches!(crate::s3::resolve_active_config(&store::forge_home()), Ok(None))
+        {
+            return None;
+        }
+        let read;
+        let wanted = match rmeta_data {
+            Some(data) => data.bytes(),
+            None => {
+                read = store::HashedBytes::new(fs::read(rmeta_path).ok()?);
+                (read.sha() == rmeta.sha).then(|| read.bytes())?
+            }
+        };
+        let offset = match rlib_data {
+            Some(data) => store::find_rmeta(&mut io::Cursor::new(data.bytes()), wanted),
+            None => store::find_rmeta(&mut fs::File::open(rlib_path).ok()?, wanted),
+        };
+        Some(store::Part { rel: rmeta.rel.clone(), of: rlib.sha.clone(), offset: offset.ok()?? })
     }
 
     fn resolve_s3_client(&self) -> Option<crate::s3::S3Client> {
@@ -19635,6 +19700,77 @@ mod tests {
         assert_eq!(fs::read(&old).unwrap(), b"new output");
         assert_eq!(fs::read(&other).unwrap(), b"metadata");
         assert_eq!(extern_id(&old), (unit_id("k1", &m.outputs[0].sha), true));
+    }
+
+    /// On a volume that shares no blocks, a library's `.rmeta` is stored only
+    /// inside its `.rlib`, unless an S3 store needs both files.
+    #[cfg(windows)]
+    #[test]
+    fn a_library_stores_its_metadata_once_unless_s3_needs_the_file() {
+        const NAME: &str = "wrapper::tests::a_library_stores_its_metadata_once_unless_s3_needs_the_file";
+        const ONCE: &str = "FORGE_TEST_METADATA_ONCE";
+        let f = Fixture::new("metadata-once");
+        let Some(once) = std::env::var_os(ONCE) else {
+            // The configuration is process-wide. A bucket name no client is
+            // made for counts as configured, and nothing goes to a network.
+            for (once, bucket) in [("1", ""), ("0", "INVALID_UPPER")] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([NAME, "--exact", "--test-threads=1"])
+                    .envs([(ONCE, once), ("FORGE_STORE_S3_BUCKET", bucket)])
+                    .env("FORGE_HOME", f.dir.join("home"))
+                    .env_remove("FORGE_STORE_COMPRESS")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+            }
+            return;
+        };
+        let store = Store::new(&f.ctx.store_root);
+        if !store.keeps_compressed(Path::new("x")) {
+            return;
+        }
+        let cmd = f.cmdline();
+        let inv = parse_invocation(&cmd).unwrap();
+        let k1 = "a".repeat(64);
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None, report: None, guarded: false };
+        let (lib, meta) = (inv.out_dir.join("libfoo-abc.rlib"), inv.out_dir.join("libfoo-abc.rmeta"));
+        let src = f.dir.join("lib.rs");
+        for kept_in_memory in [true, false] {
+            let rmeta = format!("rust metadata, {kept_in_memory}. ").repeat(20_000).into_bytes();
+            let mut rlib = format!("!<arch>\n{:<48}{:<10}`\n", "lib.rmeta/", rmeta.len() + 6).into_bytes();
+            rlib.extend_from_slice(b"object");
+            rlib.extend_from_slice(&rmeta);
+            fs::write(&src, format!("// {kept_in_memory}")).unwrap();
+            fs::write(inv.out_dir.join("foo-abc.d"), format!("{}: {}\n\n{}:\n", lib.display(), src.display(), src.display())).unwrap();
+            let outputs = [(&lib, &rlib), (&meta, &rmeta)].map(|(path, bytes)| {
+                fs::write(path, bytes).unwrap();
+                let hashed = store::HashedBytes::new(bytes.clone());
+                let output = Output { rel: path.file_name().unwrap().to_str().unwrap().into(), sha: hashed.sha().into(), size: hashed.len() as u64, exec: false };
+                (path.clone(), output, kept_in_memory.then_some(hashed), None)
+            });
+            let started = SystemTime::now() + std::time::Duration::from_secs(5);
+            unit.put(started, 1, outputs.into(), b"", b"", &HashMap::new(), false, false, None).unwrap();
+            let (path, m) = store.manifests(&k1).next().unwrap();
+            assert_eq!(m.part.is_some(), once == "1");
+            assert_eq!(store.has_blob(&m.outputs[1].sha, None), once == "0");
+
+            for path in [&lib, &meta] {
+                fs::write(path, b"previous output").unwrap();
+            }
+            // Both files or neither, whichever way they are stored.
+            let zst = store.compressed_blob_path(&m.outputs[0].sha);
+            let good = fs::read(&zst).unwrap();
+            fs::write(&zst, &good[..good.len() - 1]).unwrap();
+            assert!(unit.restore(&k1, &path, &m).is_err());
+            assert!([&lib, &meta].iter().all(|path| fs::read(path).unwrap() == b"previous output"));
+            fs::write(&zst, good).unwrap();
+            assert!(unit.restore(&k1, &path, &m).unwrap());
+            assert!(fs::read(&lib).unwrap() == rlib && fs::read(&meta).unwrap() == rmeta);
+            assert_eq!(extern_id(&meta), (unit_id(&k1, &m.outputs[1].sha), true));
+            assert!(fs::read_dir(inv.out_dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".forge-tmp-")));
+            fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]
