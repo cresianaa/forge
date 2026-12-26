@@ -63,6 +63,7 @@ mod fuzz;
 mod hash;
 mod install;
 mod macro_scan;
+mod macro_traits;
 // (ELF and Mach-O compilers, ccache and Xcode are Unix's.)
 #[cfg_attr(windows, allow(dead_code))]
 mod native_cache;

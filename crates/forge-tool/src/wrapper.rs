@@ -128,6 +128,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::explain;
 use crate::hash::{self, Hasher};
+use crate::macro_traits::{self, Traits};
 use crate::store::{self, Manifest, Method, Output, Store};
 use crate::toolchain_id::Installation;
 
@@ -4153,7 +4154,7 @@ fn write_manifest_reader_with_stamp(
         || (dylib
             && match data {
                 Some(bytes) => contains(bytes, b"CARGO_MANIFEST_"),
-                None => file_reads_manifest(artifact),
+                None => macro_traits::known(sha).map_or_else(|| file_reads_manifest(artifact), |t| t.reads_manifest),
             });
     let record = match stamp {
         Some(st) => format!("2\t{}\t{sha}\t{st}\n", combined as u8),
@@ -4254,18 +4255,24 @@ fn write_impure_macro_with_stamp(
     }
     let own_impure = if !dylib {
         false
-    } else if let Some(bytes) = data {
-        let is_pm = crate::macro_scan::is_proc_macro_dylib_bytes(bytes);
-        write_proc_macro_marker(artifact, is_pm, stamp);
-        is_pm && crate::macro_scan::dylib_is_impure(bytes)
-    } else if let Some(prev) = existing_impure_flag_for_sha(artifact, sha) {
+    } else if data.is_none()
+        && let Some(prev) = existing_impure_flag_for_sha(artifact, sha)
+    {
         prev
     } else {
-        fs::read(artifact).ok().is_some_and(|bytes| {
-            let is_pm = crate::macro_scan::is_proc_macro_dylib_bytes(&bytes);
-            write_proc_macro_marker(artifact, is_pm, stamp);
-            is_pm && crate::macro_scan::dylib_is_impure(&bytes)
-        })
+        let scan = |bytes: &[u8]| {
+            let traits = Traits::of(bytes);
+            macro_traits::remember(sha, bytes, traits);
+            traits
+        };
+        let traits = macro_traits::known(sha).or_else(|| match data {
+            Some(bytes) => Some(scan(bytes)),
+            None => fs::read(artifact).ok().map(|bytes| scan(&bytes)),
+        });
+        if let Some(traits) = traits {
+            write_proc_macro_marker(artifact, traits.proc_macro, stamp);
+        }
+        traits.is_some_and(|traits| traits.impure)
     };
     if dep == ImpureDep::FallbackImpure && !own_impure {
         return;
@@ -22001,6 +22008,41 @@ mod tests {
         assert!(is_link(&["--crate-type", "dylib", "--emit=dep-info,link"]));
         assert!(is_link(&["--crate-type", "proc-macro", "--emit=dep-info,link"]));
         assert!(is_link(&["--test", "--emit=dep-info,link"]));
+    }
+
+    /// A library restored into another target directory is not scanned again,
+    /// and what its dependencies made of it stays out of the record.
+    #[test]
+    fn a_known_library_is_not_scanned_again() {
+        let dir = store::test_dir("known-library");
+        let bytes = b"code __rustc_proc_macro_decls_1111__ of a pure macro";
+        let sha = hash::hex_of(bytes);
+        // What the three sidecars of `name`, restored or just compiled, say.
+        let flags = |name: &str, dep: ImpureDep, data: Option<&[u8]>| {
+            let dll = dir.join(name).join("mac.dll");
+            fs::create_dir_all(dll.parent().unwrap()).unwrap();
+            fs::write(&dll, bytes).unwrap();
+            let stamp = extern_stamp_path(&dll);
+            write_manifest_reader_with_stamp(&dll, false, &sha, stamp.as_deref(), data);
+            write_impure_macro_with_stamp(&dll, dep, &sha, stamp.as_deref(), data);
+            let flag = |file: PathBuf| fs::read_to_string(file).unwrap().split('\t').nth(1).unwrap().to_owned();
+            [manifest_reader_file(&dll), impure_macro_file(&dll), proc_macro_marker_file(&dll)].map(flag).join("")
+        };
+        let traits = |reads_manifest, impure| Traits { proc_macro: true, reads_manifest, impure };
+        for (name, data) in [("restored", None), ("compiled", Some(bytes.as_slice()))] {
+            macro_traits::tests::with_records(&dir.join(name).join("records"), || {
+                assert_eq!(macro_traits::known(&sha), None);
+                assert_eq!(flags(&format!("{name}-1"), ImpureDep::VerifiedImpure, data), "011", "{name}");
+                assert_eq!(macro_traits::known(&sha), Some(traits(false, false)), "{name}");
+                assert_eq!(flags(&format!("{name}-2"), ImpureDep::Clean, None), "001", "{name}");
+                // No scan would find this.
+                macro_traits::tests::plant(&sha, traits(true, true));
+                assert_eq!(flags(&format!("{name}-3"), ImpureDep::Clean, None), "111", "{name}");
+            });
+        }
+        // Without records every library is scanned.
+        assert_eq!(flags("unrecorded", ImpureDep::Clean, None), "001");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
