@@ -1,11 +1,59 @@
 //! The built-in C object cache, through an alias of the forge binary.
-#![cfg(unix)]
+#![cfg(any(unix, all(windows, target_env = "gnu")))]
 
+use std::env::consts::EXE_SUFFIX;
 use std::fs;
-use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
+
+const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+/// The system's compiler.
+fn system(driver: &str) -> PathBuf {
+    if cfg!(unix) {
+        return Path::new("/usr/bin").join(driver);
+    }
+    let file = format!("{driver}{EXE_SUFFIX}");
+    let path = std::env::var_os("PATH").unwrap();
+    std::env::split_paths(&path).map(|dir| dir.join(&file)).find(|f| f.is_file()).unwrap_or(file.into())
+}
+
+/// Where a fixture is. A hard link of forge has to be on forge's volume.
+fn base_dir() -> PathBuf {
+    if cfg!(windows) { env!("CARGO_TARGET_TMPDIR").into() } else { std::env::temp_dir() }
+}
+
+/// Another name for a file.
+fn link_file(target: impl AsRef<Path>, link: impl AsRef<Path>) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    fs::hard_link(target, link).unwrap();
+}
+
+/// Another name for a directory. On Windows a junction, which needs no
+/// privilege.
+fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        // `cmd` takes `/x` for an option.
+        let [link, target] = [link, target].map(|path| path.to_str().unwrap().replace('/', "\\"));
+        let out = Command::new("cmd").args(["/c", "mklink", "/J", &link, &target]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+/// Is `path` in the object? gcc writes one with either separator on Windows.
+fn names(object: &[u8], path: &Path) -> bool {
+    let plain = |bytes: &[u8]| -> Vec<u8> {
+        if cfg!(windows) { bytes.iter().map(|b| if *b == b'\\' { b'/' } else { *b }).collect() } else { bytes.to_vec() }
+    };
+    let needle = plain(path.to_str().unwrap().as_bytes());
+    plain(object).windows(needle.len()).any(|w| w == needle)
+}
 
 struct Fixture {
     dir: PathBuf,
@@ -30,16 +78,18 @@ impl Fixture {
     }
 
     fn new_with_options(name: &str, reject_prefix_map: bool) -> Fixture {
-        let dir = std::env::temp_dir().join(format!("forge-native-{}-{name}", std::process::id()));
+        let dir = base_dir().join(format!("forge-native-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let (wrappers, tools) = (dir.join("cache/native-wrappers/x"), dir.join("tools"));
         for d in [&wrappers, &tools, &dir.join("src")] {
             fs::create_dir_all(d).unwrap();
         }
         let dir = dir.canonicalize().unwrap();
-        symlink(env!("CARGO_BIN_EXE_forge"), wrappers.join("cc")).unwrap();
-        if Path::new("/usr/bin/c++").exists() {
-            symlink(env!("CARGO_BIN_EXE_forge"), wrappers.join("c++")).unwrap();
+        #[cfg(windows)]
+        let dir = PathBuf::from(dir.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        link_file(env!("CARGO_BIN_EXE_forge"), wrappers.join(format!("cc{EXE_SUFFIX}")));
+        if system("c++").exists() {
+            link_file(env!("CARGO_BIN_EXE_forge"), wrappers.join(format!("c++{EXE_SUFFIX}")));
         }
         let counter = dir.join("counter.c");
         let reject = if reject_prefix_map {
@@ -47,6 +97,9 @@ impl Fixture {
         } else {
             ""
         };
+        #[cfg(windows)]
+        fs::write(&counter, windows_counter(&dir, reject)).unwrap();
+        #[cfg(unix)]
         fs::write(
             &counter,
             format!(
@@ -75,11 +128,18 @@ impl Fixture {
             ),
         )
         .unwrap();
-        assert!(Command::new("/usr/bin/cc").arg(&counter).arg("-o").arg(dir.join("tools/cc")).status().unwrap().success());
-        if Path::new("/usr/bin/c++").exists() {
-            symlink(dir.join("tools/cc"), dir.join("tools/c++")).unwrap();
+        let tool = |driver: &str| dir.join("tools").join(format!("{driver}{EXE_SUFFIX}"));
+        assert!(Command::new(system("cc")).arg(&counter).arg("-o").arg(tool("cc")).status().unwrap().success());
+        if system("c++").exists() {
+            link_file(tool("cc"), tool("c++"));
         }
-        let path = std::env::join_paths([dir.join("cache/native-wrappers/x"), dir.join("tools"), "/usr/bin".into(), "/bin".into()]).unwrap();
+        let system_dirs: [PathBuf; 2] = if cfg!(windows) {
+            [system("cc").parent().unwrap().into(), Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32")]
+        } else {
+            ["/usr/bin".into(), "/bin".into()]
+        };
+        let [bin, sys] = system_dirs;
+        let path = std::env::join_paths([dir.join("cache/native-wrappers/x"), dir.join("tools"), bin, sys]).unwrap();
         Fixture { path: path.into_string().unwrap(), dir }
     }
 
@@ -151,6 +211,37 @@ impl Fixture {
     }
 }
 
+/// Windows has no `exec`, and a program there splits its own command line:
+/// the compiler gets the same one.
+#[cfg(windows)]
+fn windows_counter(dir: &Path, reject: &str) -> String {
+    let c = |path: PathBuf| path.to_str().unwrap().replace('\\', "/");
+    format!(
+        "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <windows.h>\n\
+         int main(int argc, char **argv) {{\n\
+         {reject}\
+         const char *base = argv[0]; for (const char *p = base; *p; p++) if (*p == '/' || *p == '\\\\') base = p + 1;\n\
+         const char *real = !strncmp(base, \"c++\", 3) ? \"{cxx}\" : \"{cc}\";\n\
+         const char *kind = \"other\";\n\
+         for (int i = 1; i < argc; i++) {{ if (!strcmp(argv[i], \"-E\")) kind = \"preprocess\"; if (!strcmp(argv[i], \"-c\")) kind = \"compile\"; }}\n\
+         FILE *f = fopen(\"{runs}\", \"a\"); fprintf(f, \"%s\\n\", kind); fclose(f);\n\
+         char *rest = GetCommandLineA(); int quoted = 0;\n\
+         for (; *rest && (quoted || *rest != ' '); rest++) if (*rest == '\"') quoted = !quoted;\n\
+         FILE *a = fopen(\"{argvs}\", \"a\"); fprintf(a, \"%s\\n\", rest); fclose(a);\n\
+         char *line = malloc(strlen(rest) + strlen(real) + 3); sprintf(line, \"\\\"%s\\\"%s\", real, rest);\n\
+         STARTUPINFOA si = {{ sizeof si }}; PROCESS_INFORMATION pi; DWORD st = 1;\n\
+         if (!CreateProcessA(real, line, 0, 0, TRUE, 0, 0, 0, &si, &pi)) return 127;\n\
+         WaitForSingleObject(pi.hProcess, INFINITE); GetExitCodeProcess(pi.hProcess, &st);\n\
+         const char *hook = getenv(\"FORGE_TEST_AFTER_COMPILE\");\n\
+         if (hook && !strcmp(kind, \"compile\")) system(hook);\n\
+         return st; }}\n",
+        cc = c(system("cc")),
+        cxx = c(system("c++")),
+        runs = c(dir.join("runs")),
+        argvs = c(dir.join("argvs")),
+    )
+}
+
 #[test]
 fn a_second_output_directory_reuses_the_object() {
     let f = Fixture::new("reuse");
@@ -220,9 +311,7 @@ fn target_dir_debug_paths_are_remapped_and_shared_across_worktrees() {
     assert_eq!(one, two);
     assert_eq!(f.compilations(), 1);
     for worktree in ["one", "two"] {
-        let needle = f.dir.join(worktree);
-        let needle = needle.to_str().unwrap().as_bytes();
-        assert!(!one.windows(needle.len()).any(|w| w == needle), "target_dir leaked for {worktree}");
+        assert!(!names(&one, &f.dir.join(worktree)), "target_dir leaked for {worktree}");
     }
     assert!(one.windows(b"/forge-target/".len()).any(|w| w == b"/forge-target/"));
 
@@ -237,8 +326,7 @@ fn target_dir_debug_paths_are_remapped_and_shared_across_worktrees() {
     assert!(f.cc(&["-g", &sib_inc, "-c", "sib.c", "-o", sib_obj.to_str().unwrap()], &[("OUT_DIR", &out)]).status.success());
     let sib_bytes = fs::read(&sib_obj).unwrap();
     assert!(!sib_bytes.windows(b"/forge-target-other".len()).any(|w| w == b"/forge-target-other"));
-    let sib_needle = sibling.to_str().unwrap().as_bytes();
-    assert!(sib_bytes.windows(sib_needle.len()).any(|w| w == sib_needle));
+    assert!(names(&sib_bytes, &sibling));
 }
 
 #[test]
@@ -265,14 +353,10 @@ fn an_object_with_a_path_stays_where_the_path_is_right() {
     let one = build("one", "-g");
     let two = build("two", "-g");
     assert_eq!(f.compilations(), 2);
-    let one_needle = f.dir.join("one");
-    let one_needle = one_needle.to_str().unwrap().as_bytes();
-    let two_needle = f.dir.join("two");
-    let two_needle = two_needle.to_str().unwrap().as_bytes();
-    assert!(one.windows(one_needle.len()).any(|w| w == one_needle));
-    assert!(two.windows(two_needle.len()).any(|w| w == two_needle));
+    assert!(names(&one, &f.dir.join("one")));
+    assert!(names(&two, &f.dir.join("two")));
     assert!(!one.windows(b"/forge-workspace".len()).any(|w| w == b"/forge-workspace"));
-    assert!(!two.windows(one_needle.len()).any(|w| w == one_needle));
+    assert!(!names(&two, &f.dir.join("one")));
     build("two", "-g");
     assert_eq!(f.compilations(), 2);
     build("one", "-g0");
@@ -298,9 +382,7 @@ fn compiler_without_file_prefix_map_falls_back_without_leaking_paths() {
     build("one", "-g");
     let two = build("two", "-g");
     assert_eq!(f.compilations(), 2);
-    let needle = f.dir.join("one");
-    let needle = needle.to_str().unwrap().as_bytes();
-    assert!(!two.windows(needle.len()).any(|w| w == needle));
+    assert!(!names(&two, &f.dir.join("one")));
     build("two", "-g");
     assert_eq!(f.compilations(), 2);
     build("one", "-g0");
@@ -320,8 +402,6 @@ fn passthrough_and_coverage_compiles_are_not_remapped() {
     )
     .unwrap();
     let include = format!("-I{}", out.display());
-    let needle = f.dir.join("one");
-    let needle = needle.to_str().unwrap().as_bytes();
 
     // Pass-through compile (`-fsanitize=address`): goes to compiler unchanged, no prefix map.
     let asan_obj = out.join("asan.o");
@@ -331,7 +411,7 @@ fn passthrough_and_coverage_compiles_are_not_remapped() {
     );
     assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
     let asan_bytes = fs::read(&asan_obj).unwrap();
-    assert!(asan_bytes.windows(needle.len()).any(|w| w == needle), "expected real path in asan object");
+    assert!(names(&asan_bytes, &ws), "expected real path in asan object");
     assert!(!asan_bytes.windows(b"/forge-target".len()).any(|w| w == b"/forge-target"));
     assert!(!asan_bytes.windows(b"/forge-workspace".len()).any(|w| w == b"/forge-workspace"));
 
@@ -339,8 +419,8 @@ fn passthrough_and_coverage_compiles_are_not_remapped() {
     // when supported by the system compiler): no prefix map.
     let mut expected_compiles = 1;
     let mut cov_cases: Vec<(&str, Vec<&str>)> = vec![("cov-gcov.o", vec!["--coverage"])];
-    if Command::new("/usr/bin/cc")
-        .args(["-fprofile-instr-generate", "-fcoverage-mapping", "-E", "-x", "c", "/dev/null"])
+    if Command::new(system("cc"))
+        .args(["-fprofile-instr-generate", "-fcoverage-mapping", "-E", "-x", "c", NULL_DEVICE])
         .output()
         .is_ok_and(|o| o.status.success())
     {
@@ -354,7 +434,7 @@ fn passthrough_and_coverage_compiles_are_not_remapped() {
         let res = f.cc(&args, &[("OUT_DIR", &out), ("__FORGE_WORKSPACE_ROOT", &ws)]);
         assert!(res.status.success(), "{obj_name}: {}", String::from_utf8_lossy(&res.stderr));
         let cov_bytes = fs::read(&cov_obj).unwrap();
-        assert!(cov_bytes.windows(needle.len()).any(|w| w == needle), "expected real path in {obj_name}");
+        assert!(names(&cov_bytes, &ws), "expected real path in {obj_name}");
         assert!(!cov_bytes.windows(b"/forge-target".len()).any(|w| w == b"/forge-target"));
         assert!(!cov_bytes.windows(b"/forge-workspace".len()).any(|w| w == b"/forge-workspace"));
         expected_compiles += 1;
@@ -544,11 +624,20 @@ fn direct_mode_skips_preprocess_and_invalidates_on_source_headers_and_shadowing(
     // 8. Replacing a header with a symlink invalidates direct mode.
     let alt = f.dir.join("alt_leaf.h");
     fs::write(&alt, "#define LEAF 99\n").unwrap();
-    fs::remove_file(early.join("sub/leaf.h")).unwrap();
-    symlink(&alt, early.join("sub/leaf.h")).unwrap();
-    let pre_before_sym = f.preprocesses();
-    let _ = run(&[], &[]);
-    assert!(f.preprocesses() > pre_before_sym, "regular->symlink replacement must invalidate direct mode");
+    let leaf = early.join("sub/leaf.h");
+    fs::remove_file(&leaf).unwrap();
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&alt, &leaf).map(|()| true).unwrap();
+    // Windows wants a privilege for it.
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(&alt, &leaf).is_ok();
+    if linked {
+        let pre_before_sym = f.preprocesses();
+        let _ = run(&[], &[]);
+        assert!(f.preprocesses() > pre_before_sym, "regular->symlink replacement must invalidate direct mode");
+    } else {
+        fs::copy(&alt, &leaf).unwrap();
+    }
 
     // 9. Changing `-D`, flags, or `KEY_ENV` invalidates direct mode.
     let pre_before_define = f.preprocesses();
@@ -612,11 +701,12 @@ fn direct_mode_depfiles_and_fresh_target_dir_relocation() {
         )
     };
 
+    let [wt1, wt2] = ["wt1", "wt2"].map(|wt| format!("{wt}{MAIN_SEPARATOR_STR}target"));
     let (obj1, err1, dep1) = build("wt1");
     assert_eq!(f.compilations(), 1);
     assert!(err1.contains("out-dir warning"), "{err1}");
-    assert!(err1.contains("wt1/target"), "{err1}");
-    assert!(dep1.contains("wt1/target"), "{dep1}");
+    assert!(err1.contains(&wt1), "{err1}");
+    assert!(dep1.contains(&wt1), "{dep1}");
     let pre_after_wt1 = f.preprocesses();
 
     // Fresh CARGO_TARGET_DIR (`wt2`): MUST hit in direct mode (0 compiles, 0 preprocesses),
@@ -627,8 +717,8 @@ fn direct_mode_depfiles_and_fresh_target_dir_relocation() {
     assert_eq!(f.compilations(), 1, "fresh OUT_DIR with warning must hit shared cache");
     assert_eq!(f.preprocesses(), pre_after_wt1, "fresh OUT_DIR must hit direct mode without cc -E");
     assert!(err2.contains("out-dir warning"), "{err2}");
-    assert!(err2.contains("wt2/target") && !err2.contains("wt1/target"), "stderr must remap to wt2: {err2}");
-    assert!(dep2.contains("wt2/target") && !dep2.contains("wt1/target"), "depfile must remap to wt2: {dep2}");
+    assert!(err2.contains(&wt2) && !err2.contains(&wt1), "stderr must remap to wt2: {err2}");
+    assert!(dep2.contains(&wt2) && !dep2.contains(&wt1), "depfile must remap to wt2: {dep2}");
     assert!(dep2.contains("local.h") && dep2.contains("gen.h"), "{dep2}");
 }
 
@@ -754,7 +844,7 @@ fn direct_mode_soundness_include_search_order_mismatches() {
         fs::write(shadow_dir.join("H.h"), "#define V 2\n").unwrap();
         assert!(f.cc(&args, &[]).status.success());
         let after = fs::read(f.dir.join("src/a.o")).unwrap();
-        let ref_out = Command::new("/usr/bin/cc")
+        let ref_out = Command::new(system("cc"))
             .args(["-F", fw_str, "-I", inc_str, "-c", "a.c", "-o", "ref.o"])
             .current_dir(f.dir.join("src"))
             .status()
@@ -766,7 +856,7 @@ fn direct_mode_soundness_include_search_order_mismatches() {
 
     // Blocker 2: C++ driver (`c++`) compiling a `.c` file uses C++ include dirs
     // and `CPLUS_INCLUDE_PATH`.
-    if Path::new("/usr/bin/c++").exists() {
+    if system("c++").exists() {
         let f = Fixture::new("soundness-cxx-driver");
         let late = f.dir.join("late");
         let cp = f.dir.join("cp");
@@ -786,7 +876,7 @@ fn direct_mode_soundness_include_search_order_mismatches() {
         fs::write(cp.join("x.h"), "#define V 2\n").unwrap();
         assert!(f.cxx(&args, &env).status.success());
         let after = fs::read(f.dir.join("src/a.o")).unwrap();
-        let ref_out = Command::new("/usr/bin/c++")
+        let ref_out = Command::new(system("c++"))
             .args(["-idirafter", late_str, "-c", "a.c", "-o", "ref.o"])
             .current_dir(f.dir.join("src"))
             .env("CPLUS_INCLUDE_PATH", &cp)
@@ -800,8 +890,8 @@ fn direct_mode_soundness_include_search_order_mismatches() {
     // Blocker 3: `-I <system_dir> -isystem <d>` drops `-I <system_dir>` from
     // user priority so `<d>` takes precedence over `<system_dir>`.
     {
-        let probe = Command::new("/usr/bin/cc")
-            .args(["-x", "c", "-E", "-v", "/dev/null", "-o", "/dev/null"])
+        let probe = Command::new(system("cc"))
+            .args(["-x", "c", "-E", "-v", NULL_DEVICE])
             .env("LC_ALL", "C")
             .output()
             .unwrap();
@@ -828,7 +918,7 @@ fn direct_mode_soundness_include_search_order_mismatches() {
             fs::write(d.join("errno.h"), "#define SHADOWED_ERRNO 1\n").unwrap();
             assert!(f.cc(&args, &[]).status.success());
             let after = fs::read(f.dir.join("src/a.o")).unwrap();
-            let ref_out = Command::new("/usr/bin/cc")
+            let ref_out = Command::new(system("cc"))
                 .args(["-I", sys_dir, "-isystem", d_str, "-c", "a.c", "-o", "ref.o"])
                 .current_dir(f.dir.join("src"))
                 .status()
@@ -840,8 +930,8 @@ fn direct_mode_soundness_include_search_order_mismatches() {
     }
 
     // Blocker 4: `-fms-compatibility` walks the entire includer stack.
-    if Command::new("/usr/bin/cc")
-        .args(["-fms-compatibility", "-x", "c", "-E", "/dev/null", "-o", "/dev/null"])
+    if Command::new(system("cc"))
+        .args(["-fms-compatibility", "-x", "c", "-E", NULL_DEVICE])
         .output()
         .is_ok_and(|o| o.status.success())
     {
@@ -862,7 +952,7 @@ fn direct_mode_soundness_include_search_order_mismatches() {
         f.write("x.h", "#define V 2\n");
         assert!(f.cc(&args, &[]).status.success());
         let after = fs::read(f.dir.join("src/a.o")).unwrap();
-        let ref_out = Command::new("/usr/bin/cc")
+        let ref_out = Command::new(system("cc"))
             .args(["-fms-compatibility", "-I", inc_str, "-c", "a.c", "-o", "ref.o"])
             .current_dir(f.dir.join("src"))
             .status()
@@ -882,7 +972,7 @@ fn direct_mode_soundness_scanner_and_gch_siblings() {
     fs::create_dir_all(&probe_dir).unwrap();
     let probe_c = probe_dir.join("probe.c");
     fs::write(&probe_c, "#if __has_embed(\"missing.bin\")\nint v = 2;\n#else\nint v = 1;\n#endif\n").unwrap();
-    let supports_has_embed = Command::new("/usr/bin/cc")
+    let supports_has_embed = Command::new(system("cc"))
         .args(["-std=c23", "-c", probe_c.to_str().unwrap(), "-o", probe_dir.join("probe.o").to_str().unwrap()])
         .output()
         .is_ok_and(|o| o.status.success());
@@ -899,7 +989,7 @@ fn direct_mode_soundness_scanner_and_gch_siblings() {
         f.write("opt.bin", "hi\n");
         assert!(f.cc(&args, &[]).status.success());
         let after = fs::read(f.dir.join("src/a.o")).unwrap();
-        assert!(Command::new("/usr/bin/cc")
+        assert!(Command::new(system("cc"))
             .args(["-std=c23", "-c", "a.c", "-o", "ref.o"])
             .current_dir(f.dir.join("src"))
             .status()
@@ -923,7 +1013,7 @@ fn direct_mode_soundness_scanner_and_gch_siblings() {
         f2.write("data.bin", "BBBB");
         assert!(f2.cc(&args, &[]).status.success());
         let after = fs::read(f2.dir.join("src/a.o")).unwrap();
-        assert!(Command::new("/usr/bin/cc")
+        assert!(Command::new(system("cc"))
             .args(["-std=c23", "-c", "a.c", "-o", "ref.o"])
             .current_dir(f2.dir.join("src"))
             .status()
@@ -992,7 +1082,7 @@ fn direct_mode_soundness_save_walk_toctou_and_literal_stderr() {
         let f = Fixture::new("soundness-save-toctou-delete");
         f.write("a.c", "#if __has_include(\"opt.h\")\nint v = 2;\n#else\nint v = 1;\n#endif\n");
         f.write("opt.h", "/* opt */\n");
-        let hook = format!("rm -f {}", f.dir.join("src/opt.h").display());
+        let hook = format!("{} {}", if cfg!(windows) { "del" } else { "rm -f" }, f.dir.join("src").join("opt.h").display());
         let args = ["-c", "a.c", "-o", "a.o"];
         let res1 = f.cc(&args, &[("FORGE_TEST_AFTER_COMPILE", Path::new(&hook))]);
         assert!(res1.status.success(), "{}", String::from_utf8_lossy(&res1.stderr));
@@ -1002,7 +1092,7 @@ fn direct_mode_soundness_save_walk_toctou_and_literal_stderr() {
         let res2 = f.cc(&args, &[]);
         assert!(res2.status.success(), "{}", String::from_utf8_lossy(&res2.stderr));
         let obj2 = fs::read(f.dir.join("src/a.o")).unwrap();
-        assert!(Command::new("/usr/bin/cc")
+        assert!(Command::new(system("cc"))
             .args(["-c", "a.c", "-o", "ref.o"])
             .current_dir(f.dir.join("src"))
             .status()
@@ -1017,7 +1107,7 @@ fn direct_mode_soundness_save_walk_toctou_and_literal_stderr() {
     {
         let f = Fixture::new("soundness-save-toctou-create");
         f.write("a.c", "#if __has_include(\"opt.h\")\nint v = 2;\n#else\nint v = 1;\n#endif\n");
-        let hook = format!("echo '/* opt */' > {}", f.dir.join("src/opt.h").display());
+        let hook = format!("echo // opt > {}", f.dir.join("src").join("opt.h").display());
         let args = ["-c", "a.c", "-o", "a.o"];
         let res1 = f.cc(&args, &[("FORGE_TEST_AFTER_COMPILE", Path::new(&hook))]);
         assert!(res1.status.success(), "{}", String::from_utf8_lossy(&res1.stderr));
@@ -1027,7 +1117,7 @@ fn direct_mode_soundness_save_walk_toctou_and_literal_stderr() {
         let res2 = f.cc(&args, &[]);
         assert!(res2.status.success(), "{}", String::from_utf8_lossy(&res2.stderr));
         let obj2 = fs::read(f.dir.join("src/a.o")).unwrap();
-        assert!(Command::new("/usr/bin/cc")
+        assert!(Command::new(system("cc"))
             .args(["-c", "a.c", "-o", "ref.o"])
             .current_dir(f.dir.join("src"))
             .status()
@@ -1082,7 +1172,7 @@ fn plain_asm_caching_and_swap_safety() {
 /// `key` to `target` (which must contain `/`).
 fn write_clang_hmap(out: &Path, key: &str, target: &Path) {
     let target_str = target.to_str().unwrap();
-    let (prefix_raw, suffix) = target_str.rsplit_once('/').unwrap();
+    let (prefix_raw, suffix) = target_str.rsplit_once(['/', '\\']).unwrap();
     let prefix = format!("{prefix_raw}/");
     let mut strings = Vec::new();
     strings.push(0u8);
@@ -1137,7 +1227,7 @@ fn direct_mode_soundness_digit_sep_raw_string_and_lone_cr() {
         f.write("opt.h", "\n");
         assert!(f.cc(&args, &[]).status.success());
         let after = fs::read(f.dir.join("src/a.o")).unwrap();
-        assert!(Command::new("/usr/bin/cc")
+        assert!(Command::new(system("cc"))
             .args(["-std=gnu17", "-c", "a.c", "-o", "ref.o"])
             .current_dir(f.dir.join("src"))
             .status()
@@ -1163,7 +1253,7 @@ fn direct_mode_soundness_digit_sep_raw_string_and_lone_cr() {
         f.write("opt.h", "\n");
         assert!(f.cc(&args, &[]).status.success());
         let after = fs::read(f.dir.join("src/a.o")).unwrap();
-        assert!(Command::new("/usr/bin/cc")
+        assert!(Command::new(system("cc"))
             .args(["-std=c11", "-c", "a.c", "-o", "ref.o"])
             .current_dir(f.dir.join("src"))
             .status()
@@ -1206,7 +1296,7 @@ fn direct_mode_soundness_digit_sep_raw_string_and_lone_cr() {
     fs::write(probe_dir.join("data.bin"), "AAAA").unwrap();
     let probe_c = probe_dir.join("probe.c");
     fs::write(&probe_c, "const unsigned char d[] = {0,\r#embed \"data.bin\"\n};\n").unwrap();
-    let supports_cr_embed = Command::new("/usr/bin/cc")
+    let supports_cr_embed = Command::new(system("cc"))
         .args(["-std=c23", "-c", probe_c.to_str().unwrap(), "-o", probe_dir.join("probe.o").to_str().unwrap()])
         .current_dir(&probe_dir)
         .output()
@@ -1225,7 +1315,7 @@ fn direct_mode_soundness_digit_sep_raw_string_and_lone_cr() {
         f.write("data.bin", "BBBB");
         assert!(f.cc(&args, &[]).status.success());
         let after = fs::read(f.dir.join("src/a.o")).unwrap();
-        assert!(Command::new("/usr/bin/cc")
+        assert!(Command::new(system("cc"))
             .args(["-std=c23", "-c", "a.c", "-o", "ref.o"])
             .current_dir(f.dir.join("src"))
             .status()
@@ -1266,7 +1356,7 @@ fn direct_mode_soundness_search_dir_state_hmap_and_alias() {
         assert!(f.cc(&args, &[]).status.success());
         assert!(f.preprocesses() > pre_before, "missing -I becoming file/hmap must bypass direct mode");
         let after = fs::read(f.dir.join("src/a.o")).unwrap();
-        assert!(Command::new("/usr/bin/cc")
+        assert!(Command::new(system("cc"))
             .args(["-I", hm_str, "-I", inc_str, "-c", "a.c", "-o", "ref.o"])
             .current_dir(f.dir.join("src"))
             .status()
@@ -1303,17 +1393,20 @@ fn direct_mode_soundness_search_dir_state_hmap_and_alias() {
         let first = fs::read(f.dir.join("src/a.o")).unwrap();
 
         fs::write(s1.join("foo.h"), "#define V 2\n").unwrap();
-        symlink(&inc, &s2).unwrap();
+        link_dir(&inc, &s2);
         assert!(f.cc(&args, &[]).status.success());
         let after = fs::read(f.dir.join("src/a.o")).unwrap();
-        assert!(Command::new("/usr/bin/cc")
+        assert!(Command::new(system("cc"))
             .args(["-I", inc_str, "-isystem", s1_str, "-isystem", s2_str, "-c", "a.c", "-o", "ref.o"])
             .current_dir(f.dir.join("src"))
             .status()
             .unwrap()
             .success());
         assert_eq!(after, fs::read(f.dir.join("src/ref.o")).unwrap(), "-isystem symlink alias must not false-hit");
-        assert_ne!(after, first);
+        // gcc on Windows tells directories apart by their names.
+        if cfg!(unix) {
+            assert_ne!(after, first);
+        }
     }
 
     // R2 Blocker 4 (relocated target-dir variant): fresh CARGO_TARGET_DIR with
@@ -1333,7 +1426,7 @@ fn direct_mode_soundness_search_dir_state_hmap_and_alias() {
             fs::write(inc.join("foo.h"), "#define V 1\n").unwrap();
             if alias_s2_to_inc {
                 fs::write(s1.join("foo.h"), "#define V 2\n").unwrap();
-                symlink(&inc, &s2).unwrap();
+                link_dir(&inc, &s2);
             } else {
                 fs::create_dir_all(&s2).unwrap();
             }
@@ -1361,8 +1454,11 @@ fn direct_mode_soundness_search_dir_state_hmap_and_alias() {
 
         // Fresh CARGO_TARGET_DIR where `-isystem s2` symlinks to `-I inc`: MUST NOT false-hit!
         let wt3 = run_wt("wt3", true);
-        assert_ne!(wt3, wt1, "relocated target-dir symlink alias must invalidate direct mode");
-        assert_eq!(f.compilations(), 2);
+        assert!(f.preprocesses() > pre_after_wt1, "relocated target-dir symlink alias must invalidate direct mode");
+        if cfg!(unix) {
+            assert_ne!(wt3, wt1);
+            assert_eq!(f.compilations(), 2);
+        }
     }
 }
 
@@ -1376,7 +1472,7 @@ fn direct_mode_soundness_ucn_bom_nul_trigraphs_and_c89() {
         fs::create_dir_all(&probe_dir).unwrap();
         let probe_c = probe_dir.join("probe.c");
         fs::write(&probe_c, "#define Z(x) 0\n#if Z(1\\u00e9'a)\nint v = 2;\n#else\nint v = 1;\n#endif\n").unwrap();
-        let supports_c23_ucn = Command::new("/usr/bin/cc")
+        let supports_c23_ucn = Command::new(system("cc"))
             .args(["-std=c23", "-c", probe_c.to_str().unwrap(), "-o", probe_dir.join("probe.o").to_str().unwrap()])
             .output()
             .is_ok_and(|o| o.status.success());
@@ -1396,7 +1492,7 @@ fn direct_mode_soundness_ucn_bom_nul_trigraphs_and_c89() {
             f.write("opt.h", "\n");
             assert!(f.cc(&args, &[]).status.success());
             let after = fs::read(f.dir.join("src/a.o")).unwrap();
-            assert!(Command::new("/usr/bin/cc")
+            assert!(Command::new(system("cc"))
                 .args(["-std=c23", "-c", "a.c", "-o", "ref.o"])
                 .current_dir(f.dir.join("src"))
                 .status()
@@ -1406,7 +1502,7 @@ fn direct_mode_soundness_ucn_bom_nul_trigraphs_and_c89() {
             assert_ne!(after, first);
         }
 
-        if Path::new("/usr/bin/c++").exists() {
+        if system("c++").exists() {
             let f = Fixture::new("soundness-r3-ucn-cxx");
             f.write(
                 "a.cpp",
@@ -1420,7 +1516,7 @@ fn direct_mode_soundness_ucn_bom_nul_trigraphs_and_c89() {
             f.write("opt.h", "\n");
             assert!(f.cxx(&args, &[]).status.success());
             let after = fs::read(f.dir.join("src/a.o")).unwrap();
-            assert!(Command::new("/usr/bin/c++")
+            assert!(Command::new(system("c++"))
                 .args(["-std=c++17", "-c", "a.cpp", "-o", "ref.o"])
                 .current_dir(f.dir.join("src"))
                 .status()
@@ -1443,7 +1539,7 @@ fn direct_mode_soundness_ucn_bom_nul_trigraphs_and_c89() {
                 f_dollar.write("opt.h", "\n");
                 assert!(f_dollar.cxx(&dargs, &[]).status.success());
                 let after = fs::read(f_dollar.dir.join("src/a.o")).unwrap();
-                assert!(Command::new("/usr/bin/c++")
+                assert!(Command::new(system("c++"))
                     .args(["-std=gnu++17", "-c", "a.cpp", "-o", "ref.o"])
                     .current_dir(f_dollar.dir.join("src"))
                     .status()
@@ -1487,7 +1583,7 @@ fn direct_mode_soundness_ucn_bom_nul_trigraphs_and_c89() {
         fs::write(probe_dir.join("data.bin"), "AAAA").unwrap();
         let probe_c = probe_dir.join("probe.c");
         fs::write(&probe_c, "const unsigned char d[] = {0,\n#embed \"data.bin\"\n};\n").unwrap();
-        let supports_embed = Command::new("/usr/bin/cc")
+        let supports_embed = Command::new(system("cc"))
             .args(["-std=c23", "-c", probe_c.to_str().unwrap(), "-o", probe_dir.join("probe.o").to_str().unwrap()])
             .current_dir(&probe_dir)
             .output()
@@ -1508,7 +1604,7 @@ fn direct_mode_soundness_ucn_bom_nul_trigraphs_and_c89() {
             f_bom.write("data.bin", "BBBB");
             assert!(f_bom.cc(&args, &[]).status.success());
             let after = fs::read(f_bom.dir.join("src/a.o")).unwrap();
-            assert!(Command::new("/usr/bin/cc")
+            assert!(Command::new(system("cc"))
                 .args(["-std=c23", "-c", "a.c", "-o", "ref.o"])
                 .current_dir(f_bom.dir.join("src"))
                 .status()
@@ -1529,7 +1625,7 @@ fn direct_mode_soundness_ucn_bom_nul_trigraphs_and_c89() {
                 f_nul.write("data.bin", "BBBB");
                 assert!(f_nul.cc(&args, &[]).status.success());
                 let after = fs::read(f_nul.dir.join("src/a.o")).unwrap();
-                assert!(Command::new("/usr/bin/cc")
+                assert!(Command::new(system("cc"))
                     .args(["-std=c23", "-c", "a.c", "-o", "ref.o"])
                     .current_dir(f_nul.dir.join("src"))
                     .status()
@@ -1563,7 +1659,7 @@ fn direct_mode_soundness_ucn_bom_nul_trigraphs_and_c89() {
         f.write("opt.h", "\n");
         assert!(f.cc(&args, &[]).status.success());
         let after = fs::read(f.dir.join("src/a.o")).unwrap();
-        assert!(Command::new("/usr/bin/cc")
+        assert!(Command::new(system("cc"))
             .args(["-std=c11", "-c", "a.c", "-o", "ref.o"])
             .current_dir(f.dir.join("src"))
             .status()
@@ -1586,7 +1682,7 @@ fn direct_mode_soundness_ucn_bom_nul_trigraphs_and_c89() {
         f.write("opt.h", "\n");
         assert!(f.cc(&args, &[]).status.success());
         let after = fs::read(f.dir.join("src/a.o")).unwrap();
-        assert!(Command::new("/usr/bin/cc")
+        assert!(Command::new(system("cc"))
             .args([flag, "-c", "a.c", "-o", "ref.o"])
             .current_dir(f.dir.join("src"))
             .status()
@@ -1617,7 +1713,7 @@ fn direct_mode_soundness_include_tail_pragma_and_warning_comment_desyncs() {
         );
         f.write("a.c", &src);
         let inc_flag = format!("-I{}", inc.display());
-        let probe = Command::new("/usr/bin/cc")
+        let probe = Command::new(system("cc"))
             .args([inc_flag.as_str(), "-c", "a.c", "-o", "probe.o"])
             .current_dir(f.dir.join("src"))
             .output()
@@ -1634,7 +1730,7 @@ fn direct_mode_soundness_include_tail_pragma_and_warning_comment_desyncs() {
         f.write("opt.h", "\n");
         assert!(f.cc(&args, &[]).status.success());
         let after = fs::read(f.dir.join("src/a.o")).unwrap();
-        assert!(Command::new("/usr/bin/cc")
+        assert!(Command::new(system("cc"))
             .args([inc_flag.as_str(), "-c", "a.c", "-o", "ref.o"])
             .current_dir(f.dir.join("src"))
             .status()
@@ -1651,7 +1747,7 @@ fn direct_mode_soundness_include_tail_pragma_and_warning_comment_desyncs() {
     fs::write(probe_dir.join("data.bin"), "AAAA").unwrap();
     let probe_c = probe_dir.join("probe.c");
     fs::write(&probe_c, "const unsigned char d[] = {\n#embed \"data.bin\"\n};\n").unwrap();
-    let supports_embed = Command::new("/usr/bin/cc")
+    let supports_embed = Command::new(system("cc"))
         .args(["-std=c23", "-c", probe_c.to_str().unwrap(), "-o", probe_dir.join("probe.o").to_str().unwrap()])
         .current_dir(&probe_dir)
         .output()
@@ -1675,7 +1771,7 @@ fn direct_mode_soundness_include_tail_pragma_and_warning_comment_desyncs() {
             );
             f.write("a.c", &src);
             let inc_flag = format!("-I{}", inc.display());
-            let probe = Command::new("/usr/bin/cc")
+            let probe = Command::new(system("cc"))
                 .args(["-std=c23", inc_flag.as_str(), "-c", "a.c", "-o", "probe.o"])
                 .current_dir(f.dir.join("src"))
                 .output()
@@ -1692,7 +1788,7 @@ fn direct_mode_soundness_include_tail_pragma_and_warning_comment_desyncs() {
             f.write("data.bin", "BBBB");
             assert!(f.cc(&args, &[]).status.success());
             let after = fs::read(f.dir.join("src/a.o")).unwrap();
-            assert!(Command::new("/usr/bin/cc")
+            assert!(Command::new(system("cc"))
                 .args(["-std=c23", inc_flag.as_str(), "-c", "a.c", "-o", "ref.o"])
                 .current_dir(f.dir.join("src"))
                 .status()
@@ -1728,7 +1824,7 @@ fn direct_mode_soundness_include_tail_pragma_and_warning_comment_desyncs() {
         }
     }
 
-    if Path::new("/usr/bin/c++").exists() {
+    if system("c++").exists() {
         for (name, hdr, src) in [
             ("vector", None, "#include <vector>\nint v() { std::vector<int> xs{1}; return (int)xs.size(); }\n"),
             ("ctime-cstdarg", None, "#include <ctime>\n#include <cstdarg>\nint v(std::time_t t) { return (int)t; }\n"),
@@ -1844,8 +1940,8 @@ fn direct_mode_catches_macro_pasted_clock_without_breaking_werror() {
 
 #[test]
 fn re_inoded_compiler_and_replaced_include_dirs_reuse_cache_and_detect_aliasing() {
-    use std::os::unix::fs::MetadataExt;
-
+    #[cfg(unix)]
+    let inode = |path: &Path| std::os::unix::fs::MetadataExt::ino(&fs::metadata(path).unwrap());
     let f = Fixture::new("container-overlayfs-portability");
     let inc1 = f.dir.join("inc1");
     let inc2 = f.dir.join("inc2");
@@ -1878,15 +1974,18 @@ fn re_inoded_compiler_and_replaced_include_dirs_reuse_cache_and_detect_aliasing(
     // 2. Compiler binary at the same path with identical bytes but new inode/ctime.
     // 3. Non-relocated include directories replaced with fresh directories (new inodes)
     //    holding identical header bytes.
-    let cc_bin = f.dir.join("tools/cc");
-    let cc_ino1 = fs::metadata(&cc_bin).unwrap().ino();
+    let cc_bin = f.dir.join(format!("tools/cc{EXE_SUFFIX}"));
+    #[cfg(unix)]
+    let cc_ino1 = inode(&cc_bin);
     let cc_copy = f.dir.join("tools/cc.copy");
     fs::copy(&cc_bin, &cc_copy).unwrap();
     fs::rename(&cc_copy, &cc_bin).unwrap();
-    assert_ne!(fs::metadata(&cc_bin).unwrap().ino(), cc_ino1);
+    #[cfg(unix)]
+    assert_ne!(inode(&cc_bin), cc_ino1);
 
     for (dir, header) in [(&inc1, Some(("foo.h", "#define FOO 7\n"))), (&inc2, None), (&inc3, None)] {
-        let old_ino = fs::metadata(dir).unwrap().ino();
+        #[cfg(unix)]
+        let old_ino = inode(dir);
         let fresh = dir.with_extension("fresh");
         fs::create_dir_all(&fresh).unwrap();
         if let Some((name, body)) = header {
@@ -1894,7 +1993,8 @@ fn re_inoded_compiler_and_replaced_include_dirs_reuse_cache_and_detect_aliasing(
         }
         fs::remove_dir_all(dir).unwrap();
         fs::rename(&fresh, dir).unwrap();
-        assert_ne!(fs::metadata(dir).unwrap().ino(), old_ino);
+        #[cfg(unix)]
+        assert_ne!(inode(dir), old_ino);
     }
 
     fs::remove_file(f.dir.join("src/a.o")).unwrap();
@@ -1909,7 +2009,7 @@ fn re_inoded_compiler_and_replaced_include_dirs_reuse_cache_and_detect_aliasing(
     // (without touching any included or absent header path) breaks the
     // equivalence-class bijection and must bypass direct mode.
     fs::remove_dir_all(&inc3).unwrap();
-    symlink(&inc2, &inc3).unwrap();
+    link_dir(&inc2, &inc3);
     let session3 = f.dir.join("session-3");
     let out3 = f.cc(&args, &[("__FORGE_SESSION", &session3)]);
     assert!(out3.status.success(), "{}", String::from_utf8_lossy(&out3.stderr));
@@ -1922,11 +2022,145 @@ fn re_inoded_compiler_and_replaced_include_dirs_reuse_cache_and_detect_aliasing(
     let orig_src = fs::read_to_string(f.dir.join("counter.c")).unwrap();
     fs::write(&counter_v2, format!("{orig_src}\nconst char *forge_test_compiler_v2(void) {{ return \"v2\"; }}\n")).unwrap();
     let cc_v2 = f.dir.join("tools/cc.v2");
-    assert!(Command::new("/usr/bin/cc").arg(&counter_v2).arg("-o").arg(&cc_v2).status().unwrap().success());
+    assert!(Command::new(system("cc")).arg(&counter_v2).arg("-o").arg(&cc_v2).status().unwrap().success());
     fs::rename(&cc_v2, &cc_bin).unwrap();
 
     let session4 = f.dir.join("session-4");
     let out4 = f.cc(&args, &[("__FORGE_SESSION", &session4)]);
     assert!(out4.status.success(), "{}", String::from_utf8_lossy(&out4.stderr));
     assert_eq!(f.compilations(), comps_before_v2 + 1, "modified compiler binary bytes must invalidate cache");
+}
+
+/// What only a compiler on Windows does.
+#[cfg(windows)]
+mod windows {
+    use super::*;
+
+    #[test]
+    fn response_files_are_read() {
+        let f = Fixture::new("response");
+        f.write("a.c", "int a(void) { return N; }\n");
+        let build = |line: &str| {
+            f.write("args.rsp", line);
+            let out = f.cc(&["@args.rsp"], &[]);
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            fs::read(f.dir.join("src/a.o")).unwrap()
+        };
+        let source = f.dir.join("src").join("a.c").to_str().unwrap().replace('\\', "\\\\");
+        let line = format!("-DN=1 -O2 -c \"{source}\" -o a.o\r\n");
+        let first = build(&line);
+        assert_eq!(f.compilations(), 0, "the compiler reads the options from the file");
+        let runs = || f.argvs().lines().filter(|l| l.contains("@args.rsp")).count();
+        assert_eq!((build(&line), runs()), (first.clone(), 1));
+        assert_ne!(build(&line.replace("N=1", "N=2")), first);
+        assert_eq!(runs(), 2);
+        // Versions of gcc do not agree on this one, so it is not read.
+        let odd = line.replace("-O2", "\"-DX=\\y\"");
+        build(&odd);
+        build(&odd);
+        assert_eq!(runs(), 4);
+    }
+
+    #[test]
+    fn a_failure_is_the_compiler_s_own() {
+        let f = Fixture::new("failure");
+        f.write("bad.c", "#include \"absent.h\"\nint f(void) { return missing; }\n");
+        f.write("worse.c", "int f(void) { return missing; }\n");
+        for args in [&["-c", "bad.c", "-o", "bad.o"][..], &["-c", "worse.c", "-o", "worse.o"], &["-c", "none.c", "-o", "none.o"], &["-c"]] {
+            let real = Command::new(system("cc")).args(args).current_dir(f.dir.join("src")).output().unwrap();
+            for _ in 0..2 {
+                let out = f.cc(args, &[]);
+                assert_eq!((out.status.code(), &out.stdout), (real.status.code(), &real.stdout), "{args:?}");
+                assert_eq!(String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&real.stderr), "{args:?}");
+            }
+        }
+        assert!(!f.dir.join("src/worse.o").exists());
+    }
+
+    #[test]
+    fn arguments_and_input_reach_the_compiler_unchanged() {
+        use std::io::Write;
+        use std::process::Stdio;
+        let f = Fixture::new("arguments");
+        f.write("show.c", "#include <stdio.h>\nint main(void) { puts(TEXT); return 3; }\n");
+        // The second is passed on: a compilation and link in one, with a
+        // character that means something to a MinGW program.
+        let define = r#"-DTEXT="a b\\\"c\\""#;
+        let star = r#"-DTEXT="a b\\\"*.c\\""#;
+        for _ in 0..2 {
+            let out = f.cc(&[define, "-c", "show.c", "-o", "show.o"], &[]);
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+        assert_eq!(f.compilations(), 1);
+        assert!(f.cc(&["show.o", "-o", "one.exe"], &[]).status.success());
+        assert!(f.cc(&[star, "show.c", "-o", "two.exe"], &[]).status.success());
+        for (program, text) in [("one.exe", r#"a b\"c\"#), ("two.exe", r#"a b\"*.c\"#)] {
+            let out = Command::new(f.dir.join("src").join(program)).output().unwrap();
+            assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stdout).trim_end()), (Some(3), text));
+        }
+        // Standard input is the compiler's.
+        let mut child = Command::new(f.dir.join("cache/native-wrappers/x/cc.exe"))
+            .args(["-E", "-P", "-x", "c", "-"])
+            .env("PATH", &f.path)
+            .env("__FORGE_NATIVE_STORE", f.dir.join("native-cache"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"from_stdin\n").unwrap();
+        assert_eq!(String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).trim(), "from_stdin");
+    }
+
+    #[test]
+    fn a_device_is_not_an_object() {
+        let f = Fixture::new("device");
+        f.write("a.c", "int a(void) { return 1; }\n");
+        for runs in 1..=2 {
+            assert!(f.cc(&["-c", "a.c", "-o", "NUL"], &[]).status.success());
+            assert_eq!(f.compilations(), runs);
+        }
+    }
+
+    /// Slashes, a drive in lower case and a doubled separator name the same
+    /// directory, and no object that has it in any of them is shared.
+    #[test]
+    fn a_path_in_another_spelling_is_a_path() {
+        let f = Fixture::new("spelling");
+        let build = |worktree: &str, spell: fn(&str) -> String| {
+            let src = f.dir.join(worktree).join("src");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("a.c"), "const char *file(void) { return __FILE__; }\n").unwrap();
+            let source = spell(src.join("a.c").to_str().unwrap());
+            assert!(f.cc_in(&src, &["-c", &source, "-o", "a.o"], &[]).status.success());
+            let object = fs::read(src.join("a.o")).unwrap().to_ascii_lowercase();
+            assert!(names(&object, Path::new(&src.to_str().unwrap().to_ascii_lowercase())), "{source}");
+        };
+        let spellings: [fn(&str) -> String; 3] =
+            [|p| p.replace('\\', "/"), |p| p.to_ascii_lowercase(), |p| p.replace('\\', "\\\\")];
+        for (n, spell) in spellings.into_iter().enumerate() {
+            build("one", spell);
+            build("two", spell);
+            assert_eq!(f.compilations(), 2 * n + 2);
+            build("one", spell);
+            build("two", spell);
+            assert_eq!(f.compilations(), 2 * n + 2);
+        }
+    }
+
+    /// Where a path cannot be found again in what gcc writes, an object
+    /// stays in its directory, and is reused there.
+    #[test]
+    fn a_directory_with_a_blank_keeps_its_objects() {
+        let f = Fixture::new("blank");
+        let build = |worktree: &str| {
+            let src = f.dir.join(worktree);
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("a.c"), "int a(void) { return 1; }\n").unwrap();
+            assert!(f.cc_in(&src, &["-c", "a.c", "-o", "a.o"], &[]).status.success());
+            fs::read(src.join("a.o")).unwrap()
+        };
+        let first = build("my work");
+        assert_eq!((build("my work"), f.compilations()), (first.clone(), 1));
+        assert_eq!((build("your work"), f.compilations()), (first, 2));
+    }
 }
