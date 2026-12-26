@@ -89,10 +89,49 @@ block0:
   return
 }
 "#);
-    fnattr::mark_local_nounwind(&mut m);
+    fnattr::mark_local_nounwind(&mut m, None);
     let proven = |name| m.decls.func(m.decls.func_by_name(name).unwrap()).nounwind;
     assert!(proven("leaf") && proven("private_caller"));
     assert!(!proven("replaceable") && !proven("calls_replaceable"));
+}
+
+/// The proofs settle in waves over all threads: what comes out is what
+/// asking every function again until nothing changes gives, with cycles, and
+/// with pads that only open once something they guard turns out to unwind.
+#[test]
+fn nounwind_proofs_of_a_module_are_the_greatest_fixpoint() {
+    const N: usize = 300;
+    let mut proven = 0;
+    for seed in 1..=8u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 20) as usize % n
+        };
+        let mut src = String::from("unwind\ndecl @thrower() import\n");
+        for i in 0..N {
+            // Mostly near ones: chains many waves long.
+            let some = |next: &mut dyn FnMut(usize) -> usize| if next(4) == 0 { next(N) } else { (i + next(3)) % N };
+            let (a, b, c) = (some(&mut next), some(&mut next), some(&mut next));
+            let first = if next(40) == 0 { "thrower".to_string() } else { format!("f{a}") };
+            src += &format!(
+                "func @f{i}() local {{\nblock0:\n  call @{first}()\n  call @f{b}()\n  invoke block1, catch block2\nblock1:\n  return\nblock2:\n  p = landingpad\n  call @f{c}()\n  return\n}}\n"
+            );
+        }
+        let m = parse(&src);
+        let mut expected: Vec<bool> = m.bodies.iter().map(Option::is_some).collect();
+        while let Some(i) = (0..expected.len()).find(|&i| {
+            let id = forge_ir::FuncId::new(i);
+            expected[i] && !fnattr::body_nounwind(m.body(id).unwrap(), id, &m.decls, &|g| expected[g.index()])
+        }) {
+            expected[i] = false;
+        }
+        assert_eq!(fnattr::solve_nounwind(&m.bodies, &m.decls, true, &[]), expected, "seed {seed}");
+        proven += expected.iter().filter(|&&e| e).count();
+    }
+    assert!((1..8 * N).contains(&proven), "a test of nothing: {proven} proven");
 }
 
 fn vals(xs: &[u64]) -> Vec<Val> {

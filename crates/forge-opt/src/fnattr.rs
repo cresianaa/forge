@@ -68,6 +68,14 @@ impl Summary {
     pub fn arg_readonly(&self, k: usize) -> bool {
         self.no_write && self.arg_nocapture(k) || k < MAX_ARGS && self.readonly >> k & 1 != 0
     }
+    /// With what the ABI promises about the arguments (`abi`) added. An
+    /// argument that only the ABI does not capture may be tested against null.
+    fn with_abi(mut self, abi: u32) -> Summary {
+        let forced = abi & !self.nocapture;
+        self.nocapture |= abi;
+        self.null_tested = (self.null_tested | forced) & self.nocapture;
+        self
+    }
     fn encode_lo(self) -> u64 {
         VALID | (self.no_write as u64) << 62 | (self.ret_fresh as u64) << 61 | (self.nocapture as u64) | (self.readonly as u64) << MAX_ARGS
     }
@@ -282,53 +290,67 @@ pub(crate) fn solve_nounwind(bodies: &[Option<Function>], decls: &ModuleDecls, l
         }
     }
     let mut callers: Vec<Vec<u32>> = vec![Vec::new(); n];
-    let mut queue: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
-    for (pos, &fi) in check_ids.iter().enumerate() {
-        match &per_cand_deps[pos] {
+    // What each function is recorded as a caller of.
+    let mut deps_of: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut flipped: Vec<u32> = Vec::new();
+    for (deps, &fi) in per_cand_deps.into_iter().zip(&check_ids) {
+        match deps {
             Some(deps) => {
-                for &g in deps {
+                for &g in &deps {
                     callers[g as usize].push(fi as u32);
                 }
+                deps_of[fi] = deps;
             }
             None => {
                 nu[fi] = false;
-                queue.push_back(fi as u32);
+                flipped.push(fi as u32);
             }
         }
     }
     // Propagate `false` backwards along recorded dependency edges. If a caller
     // remains `true` after an invoking callee flips (opening its unwind pad),
     // record any newly exposed callees from that pad too.
-    let mut new_deps = Vec::new();
-    while let Some(g) = queue.pop_front() {
-        let list = std::mem::take(&mut callers[g as usize]);
-        for caller in list {
-            let ci = caller as usize;
-            if !nu[ci] {
+    //
+    // All callers of what flipped last are looked at again together. One that
+    // relies on another of them finds it as it was before; if that one flips
+    // now, its callers are the next ones to look at. (There is one greatest
+    // fixpoint, whatever the order.)
+    loop {
+        let mut again: Vec<u32> = flipped.drain(..).flat_map(|g| std::mem::take(&mut callers[g as usize])).filter(|&c| nu[c as usize]).collect();
+        if again.is_empty() {
+            return nu;
+        }
+        again.sort_unstable();
+        again.dedup();
+        let found = forge_ir::threads::map(again.len(), |k| {
+            let ci = again[k] as usize;
+            let mut deps = Vec::new();
+            body_nounwind_deps(bodies[ci].as_ref().unwrap(), FuncId::new(ci), decls, &|x| nu[x.index()], &mut deps).then(|| {
+                deps.sort_unstable();
+                deps.dedup();
+                deps
+            })
+        });
+        for (caller, deps) in again.into_iter().zip(found) {
+            let Some(deps) = deps else {
+                nu[caller as usize] = false;
+                flipped.push(caller);
                 continue;
-            }
-            new_deps.clear();
-            let b = bodies[ci].as_ref().unwrap();
-            if !body_nounwind_deps(b, FuncId::new(ci), decls, &|x| nu[x.index()], &mut new_deps) {
-                nu[ci] = false;
-                queue.push_back(caller);
-            } else {
-                new_deps.sort_unstable();
-                new_deps.dedup();
-                for &dep in &new_deps {
-                    if nu[dep as usize] && !callers[dep as usize].contains(&caller) {
-                        callers[dep as usize].push(caller);
-                    }
+            };
+            let old = std::mem::replace(&mut deps_of[caller as usize], deps);
+            for &dep in &deps_of[caller as usize] {
+                if old.binary_search(&dep).is_err() {
+                    callers[dep as usize].push(caller);
                 }
             }
         }
     }
-    nu
 }
 
-/// Publish final local proofs for the machine unwind-table writer.
-pub(crate) fn mark_local_nounwind(m: &mut Module) {
-    let proofs = solve_nounwind(&m.bodies, &m.decls, true, &[]);
+/// Publish final local proofs for the machine unwind-table writer: `proofs`
+/// when [`mark_nocapture`] has made them for these bodies.
+pub(crate) fn mark_local_nounwind(m: &mut Module, proofs: Option<Vec<bool>>) {
+    let proofs = proofs.unwrap_or_else(|| solve_nounwind(&m.bodies, &m.decls, true, &[]));
     for (d, proven) in m.decls.funcs.iter_mut().zip(proofs) {
         d.nounwind |= proven;
     }
@@ -339,18 +361,21 @@ pub(crate) fn mark_local_nounwind(m: &mut Module) {
 /// calls before a tail call. Excludes `null_tested` parameters because
 /// `tail_call` trusts `FuncDecl::nocapture` for arbitrary stack-derived
 /// arguments (including shifted `p + k` probes).
-pub(crate) fn mark_nocapture(m: &mut Module) {
-    let Some(sums) = solve_module(&m.bodies, &m.decls) else { return };
-    for (i, d) in m.decls.funcs.iter_mut().enumerate() {
-        let abi = abi_nocapture(&d.sig);
-        d.nocapture = if d.linkage == Linkage::Weak {
-            abi
-        } else if let Some(s) = sums.get(FuncId::new(i)) {
-            (s.nocapture & !s.null_tested) | abi
-        } else {
-            abi
+///
+/// Returns the local `nounwind` proofs that the summaries rest on, if the
+/// module unwinds. They do not depend on the masks this changes.
+pub(crate) fn mark_nocapture(m: &mut Module) -> Option<Vec<bool>> {
+    let Solved { summaries, abi, local_nounwind } = solve_effects(&m.bodies, &m.decls, forge_ir::threads::limit());
+    for ((d, s), abi) in m.decls.funcs.iter_mut().zip(summaries).zip(abi) {
+        d.nocapture = match s {
+            Some(s) if d.linkage != Linkage::Weak => {
+                let s = s.with_abi(abi);
+                (s.nocapture & !s.null_tested) | abi
+            }
+            _ => abi,
         };
     }
+    m.decls.unwind.then_some(local_nounwind)
 }
 
 /// The parameters the ABI says are not captured: the return slot and
@@ -397,11 +422,8 @@ impl Summaries {
     /// Publishes the summary for `f`. Each `FuncId` must be published at most
     /// once so concurrent readers observing `VALID` with `Acquire` cannot mix
     /// `null_tested` and `v` halves from different writes.
-    pub fn set(&self, f: FuncId, mut s: Summary) {
-        let abi = self.abi[f.index()];
-        let forced_abi = abi & !s.nocapture;
-        s.nocapture |= abi;
-        s.null_tested = (s.null_tested | forced_abi) & s.nocapture;
+    pub fn set(&self, f: FuncId, s: Summary) {
+        let s = s.with_abi(self.abi[f.index()]);
         self.null_tested[f.index()].store(s.null_tested, Ordering::Relaxed);
         self.v[f.index()].store(s.encode_lo(), Ordering::Release);
     }
@@ -1414,6 +1436,34 @@ pub fn solve_module(bodies: &[Option<Function>], decls: &ModuleDecls) -> Option<
 
 fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, thread_limit: usize) -> Option<Summaries> {
     let n = decls.funcs.len();
+    let Solved { summaries, abi, local_nounwind } = solve_effects(bodies, decls, thread_limit);
+    let nounwind = solve_nounwind(bodies, decls, false, &local_nounwind).into_iter().map(std::sync::atomic::AtomicBool::new).collect();
+    let out = Summaries {
+        v: (0..n).map(|_| AtomicU64::new(0)).collect(),
+        null_tested: (0..n).map(|_| AtomicU32::new(0)).collect(),
+        abi,
+        nounwind,
+    };
+    for (i, s) in summaries.into_iter().enumerate() {
+        if let Some(s) = s {
+            out.set(FuncId::new(i), s);
+        }
+    }
+    Some(out)
+}
+
+/// What [`solve_effects`] finds out about the functions of a module.
+struct Solved {
+    summaries: Vec<Option<Summary>>,
+    /// [`abi_nocapture`] of each.
+    abi: Vec<u32>,
+    /// The functions that do not unwind, by their own bodies and those of
+    /// this module's other definitions. Empty if the module does not unwind.
+    local_nounwind: Vec<bool>,
+}
+
+fn solve_effects(bodies: &[Option<Function>], decls: &ModuleDecls, thread_limit: usize) -> Solved {
+    let n = decls.funcs.len();
     let all = (1u32 << MAX_ARGS) - 1;
     let top = Summary { no_write: true, ret_fresh: false, nocapture: all, readonly: all, null_tested: 0 };
     let abi: Vec<u32> = decls.funcs.iter().map(|d| abi_nocapture(&d.sig)).collect();
@@ -1446,13 +1496,13 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
     let local_nounwind = if decls.unwind { solve_nounwind(bodies, decls, true, &[]) } else { Vec::new() };
     let quiet = |g: FuncId| decls.func(g).nounwind || local_nounwind[g.index()];
     let mut callers: Vec<Vec<u32>> = vec![Vec::new(); n];
-    let mut callees: Vec<Vec<u32>> = vec![Vec::new(); n];
     let defined: Vec<usize> = (0..n).filter(|&i| analyzable(i)).collect();
     let nd = defined.len();
     let threads = thread_limit.min(nd / 32 + 1);
     let mut queued = BitSet::new(n);
     let mut queue: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
     if threads <= 1 {
+        let mut callees: Vec<Vec<u32>> = vec![Vec::new(); n];
         for &i in &defined {
             let b = bodies[i].as_ref().unwrap();
             for (_, inst) in b.layout_insts() {
@@ -1535,7 +1585,6 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
             for &g in &f_callees {
                 callers[g as usize].push(fi as u32);
             }
-            callees[fi] = f_callees;
             if new != cur[fi] {
                 cur[fi] = new;
                 changed_r1.push(fi);
@@ -1555,7 +1604,7 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
         let mut wave_budget = 16 * nd + 1024;
         while wave.len() >= 16 {
             if wave_budget < wave.len() {
-                return solve_module_with_threads(bodies, decls, 1);
+                return solve_effects(bodies, decls, 1);
             }
             wave_budget -= wave.len();
             for &c in &wave {
@@ -1617,7 +1666,7 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
         }
         if threads > 1 {
             if budget == 0 {
-                return solve_module_with_threads(bodies, decls, 1);
+                return solve_effects(bodies, decls, 1);
             }
             budget -= 1;
         }
@@ -1635,19 +1684,7 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
             }
         }
     }
-    let nounwind = solve_nounwind(bodies, decls, false, &local_nounwind).into_iter().map(std::sync::atomic::AtomicBool::new).collect();
-    let out = Summaries {
-        v: (0..n).map(|_| AtomicU64::new(0)).collect(),
-        null_tested: (0..n).map(|_| AtomicU32::new(0)).collect(),
-        abi,
-        nounwind,
-    };
-    for (i, s) in cur.iter().enumerate() {
-        if let Some(s) = s {
-            out.set(FuncId::new(i), *s);
-        }
-    }
-    Some(out)
+    Solved { summaries: cur, abi, local_nounwind }
 }
 
 #[cfg(test)]

@@ -796,7 +796,7 @@ struct Callees<'a> {
     caller: FuncId,
     direct: &'a [FuncId],
     info: &'a ModInfo,
-    done: &'a [OnceLock<Done>],
+    done: &'a [OnceLock<Box<Done>>],
 }
 
 impl<'a> Callees<'a> {
@@ -1334,6 +1334,7 @@ fn direct_callees(f: &Function) -> impl Iterator<Item = FuncId> + '_ {
 /// (bottom-up, as for acyclic code). Returns `(scc ids, heads, call graph
 /// without the dropped edges)`.
 ///
+/// `scc`, `count`: the cycles of `succ` ([`sccs`]) and their sizes.
 /// `single`: local functions with one call site, in another function,
 /// and no other reference. Such a function is inlined at that site and
 /// disappears, so up to `SINGLE` instructions it is not cut for its size:
@@ -1344,6 +1345,7 @@ fn direct_callees(f: &Function) -> impl Iterator<Item = FuncId> + '_ {
 fn break_cycles(
     nf: usize,
     succ: Vec<Vec<FuncId>>,
+    (scc, count): (&[u32], &[u32]),
     sizes: &[usize],
     single: &[bool],
     always: &[bool],
@@ -1359,11 +1361,6 @@ fn break_cycles(
     const SMALL: usize = 40;
     const SINGLE: usize = 250;
     {
-        let scc = sccs(nf, &cur);
-        let mut count = vec![0u32; nf];
-        for &c in &scc {
-            count[c as usize] += 1;
-        }
         // Never cut an `#[inline(always)]` member: its callers still need
         // its body. Cutting another member of its cycle keeps the remaining
         // graph acyclic without blocking the requested inlining.
@@ -1405,13 +1402,12 @@ fn break_cycles(
                 pick[c] = Some(f);
             }
         }
-        for g in pick.into_iter().flatten() {
+        for &g in pick.iter().flatten() {
             head.insert(g);
-            let c = scc[g];
-            for f in 0..nf {
-                if scc[f] == c {
-                    cur[f].retain(|x| x.index() != g);
-                }
+        }
+        for f in 0..nf {
+            if let Some(g) = pick[scc[f] as usize] {
+                cur[f].retain(|x| x.index() != g);
             }
         }
     }
@@ -1807,7 +1803,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         propagate_wrappers(&mut loop_called);
     }
     let always: Vec<bool> = (0..nf).map(|i| decls.funcs[i].inline == InlineHint::Always).collect();
-    let (scc, head, mut succ) = break_cycles(nf, succ, &sizes, &single, &always);
+    let (scc, head, mut succ) = break_cycles(nf, succ, (&family, &family_size), &sizes, &single, &always);
     // AttrView hides all address-taken functions. Callees can also check
     // the caller's exact dependencies, so it can still inline a known
     // direct call to a function whose address is taken elsewhere.
@@ -1877,8 +1873,10 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let early_cache = forge_ir::body_cache::FunctionCache::open(m, "early", || ("early-v2", level as u8 | info.size << 4));
     let early_hot = if level >= OptLevel::O2 { pgo_early_hot() } else { HotRound { limit: 0, depth: 0, caller_max: 0 } };
     let early_snapshot = hot_snapshot(m, early_hot.limit);
-    let inputs: Vec<Mutex<Option<Function>>> = m.bodies.iter_mut().map(|b| Mutex::new(b.take())).collect();
-    let done: Vec<OnceLock<Done>> = (0..nf).map(|_| OnceLock::new()).collect();
+    // (A `Function` is a kilobyte. It is moved by the thread that works on it,
+    // not by this one for all of the module.)
+    let inputs: Vec<Mutex<&mut Option<Function>>> = m.bodies.iter_mut().map(Mutex::new).collect();
+    let mut done: Vec<OnceLock<Box<Done>>> = (0..nf).map(|_| OnceLock::new()).collect();
 
     let module_level = level;
     let refine_large_inlining = module_level == OptLevel::O3;
@@ -2093,7 +2091,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             && calls_only_backend_intrinsics_or_panics(&body, decls)
             && has_simd_or_intrinsic(&body, decls);
         let deferred_wide_slots = pre_blocked || has_feature_blocked_calls;
-        let _ = done[fid.index()].set(Done {
+        let _ = done[fid.index()].set(Box::new(Done {
             body,
             cost,
             hot_cost,
@@ -2118,7 +2116,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             deferred_wide_slots,
             is_simd_leaf,
             early_clean,
-        });
+        }));
     };
 
     let threads = pipeline_threads(todo.len(), total_size);
@@ -2263,19 +2261,23 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let mut lates: Vec<(FuncId, SmallVec<[FuncId; 2]>)> = Vec::new();
     let mut early_clean: Vec<crate::PassMask> = vec![0; nf];
     let mut deferred_wide = BitSet::new(nf);
-    for (i, d) in done.into_iter().enumerate() {
-        if let Some(d) = d.into_inner() {
-            if !m.decls.ptr_32 && d.cold_return {
-                m.decls.funcs[i].cold = true;
-            }
-            m.bodies[i] = Some(d.body);
-            early_clean[i] = d.early_clean;
-            if d.deferred_wide_slots {
-                deferred_wide.insert(i);
-            }
-            if !d.late.is_empty() {
-                lates.push((FuncId::new(i), d.late));
-            }
+    let mut results: Vec<_> = m.bodies.iter_mut().zip(&mut done).collect();
+    let results = forge_ir::threads::map_mut(&mut results, |_, (body, done)| {
+        let d = *done.take()?;
+        **body = Some(d.body);
+        Some((d.cold_return, d.early_clean, d.deferred_wide_slots, d.late))
+    });
+    for (i, result) in results.into_iter().enumerate() {
+        let Some((cold_return, clean, deferred_wide_slots, late)) = result else { continue };
+        if !m.decls.ptr_32 && cold_return {
+            m.decls.funcs[i].cold = true;
+        }
+        early_clean[i] = clean;
+        if deferred_wide_slots {
+            deferred_wide.insert(i);
+        }
+        if !late.is_empty() {
+            lates.push((FuncId::new(i), late));
         }
     }
     if !lates.is_empty() {
@@ -2593,12 +2595,12 @@ const TINY_CLEANUP: &[&str] = &["cfg_simplify"];
 /// of every token type in `Lookahead1::peek`). Out of line, each one
 /// costs its call sites what its body would, plus a function, a symbol
 /// and an unwind entry.
-fn tiny_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
+fn tiny_callees(m: &Module) -> Vec<Option<Box<(Function, bool)>>> {
     let nf = m.decls.funcs.len();
     // Direct call sites; `u32::MAX` for a function whose address is taken
     // (it stays, whatever happens to its calls).
     let mut sites = vec![0u32; nf];
-    let walked = forge_ir::threads::map_ranges(nf, 64, |r| {
+    let walked = forge_ir::threads::map_ranges(m.bodies.len(), 64, |r| {
         let (mut called, mut addressed) = (Vec::new(), Vec::new());
         for b in m.bodies[r].iter().flatten() {
             for (_, i) in b.layout_insts() {
@@ -2627,7 +2629,7 @@ fn tiny_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
         }
     }
     forge_ir::threads::map(nf, |i| {
-        let b = m.bodies[i].as_ref()?;
+        let b = m.bodies.get(i)?.as_ref()?;
         let d = &m.decls.funcs[i];
         let entry = b.entry_block()?;
         if d.inline == InlineHint::Never || d.linkage == Linkage::Weak || b.sig.variadic_from.is_some() || b.sig != d.sig {
@@ -2658,24 +2660,24 @@ fn tiny_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
             || (inst_count <= 2 * TINY_MAX
                 && (cost <= call + TINY_SLACK
                     || (vanishes && cost <= TINY_MAX && (cost - call) * sites[i] as usize <= cost + TINY_FUNCTION)));
-        fits.then(|| (b.clone(), feature_leaf))
+        fits.then(|| Box::new((b.clone(), feature_leaf)))
     })
 }
 
 /// Inlines every call of a [`tiny_callees`] body in `f`. Returns `(changed,
 /// inlined_simd_feature_leaf)`.
-fn inline_tiny(f: &mut Function, fid: FuncId, decls: &ModuleDecls, tiny: &[Option<(Function, bool)>]) -> (bool, bool) {
+fn inline_tiny(f: &mut Function, fid: FuncId, decls: &ModuleDecls, tiny: &[Option<Box<(Function, bool)>>]) -> (bool, bool) {
     let skip_cold = crate::pgo::has_hot_pgo(f);
     let caller_decl = decls.func(fid);
     let has_simd_leaf = direct_callees(f).any(|g| {
         g != fid
             && tiny
                 .get(g.index())
-                .and_then(|t| t.as_ref())
+                .and_then(|t| t.as_deref())
                 .is_some_and(|(b, is_simd)| *is_simd && target_features_compatible(caller_decl, f, decls.func(g), b, decls))
     });
     let changed = inline_calls_of(f, fid, decls, TINY_DEPTH, skip_cold, false, None, None, &|g, _| {
-        if g != fid { tiny.get(g.index()).and_then(|t| t.as_ref()).map(|(b, _)| b) } else { None }
+        if g != fid { tiny.get(g.index()).and_then(|t| t.as_deref()).map(|(b, _)| b) } else { None }
     });
     (changed, changed && has_simd_leaf)
 }

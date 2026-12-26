@@ -128,13 +128,13 @@ pub(crate) fn dedup_anon_data(m: &mut Module) {
             }
         }
     }
-    for f in m.bodies.iter_mut().flatten() {
-        for inst in &mut f.insts {
+    forge_ir::threads::map_mut(&mut m.bodies, |_, body| {
+        for inst in body.iter_mut().flat_map(|f| &mut f.insts) {
             if let InstData::SymbolAddr { sym: Symbol::Data(t), .. } = inst {
                 *t = DataId::new(canon[t.index()] as usize);
             }
         }
-    }
+    });
 }
 
 // Keep floating-point operands in their original order because swapping
@@ -1059,44 +1059,68 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
             });
             out.into_iter().map(|a| a.into_inner()).collect()
         };
-        let mut groups: Vec<SmallVec<[FuncId; 2]>> = Vec::new();
-        let mut buckets = FxHashMap::<u64, SmallVec<[u32; 1]>>::with_capacity_and_hasher(nc, Default::default());
-        for (&id, h) in candidates.iter().zip(hashes) {
-            let f = m.body(id).unwrap();
-            let decl = m.decls.func(id);
+        let same = |id: FuncId, rep: FuncId| {
+            if helpers.is_some_and(|h| h.arms[&id].0 != h.arms[&rep].0) {
+                return false;
+            }
+            let (decl, f) = (m.decls.func(id), m.body(id).unwrap());
+            let (d, g) = (m.decls.func(rep), m.body(rep).unwrap());
+            // A body merged across different inline hints would hand the
+            // call sites of a `never` function to an `always` one (inlined
+            // by the late/tiny pass that runs after this merge), or lose an
+            // `always` one to a `never` representative.
+            (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue, decl.align, decl.inline)
+                == (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.align, d.inline)
+                && decl.target_features == d.target_features
+                && same_tables(f, g)
+                && (!pre_late || same_pre_late_facts(f, g))
+                && (m.decls.whole_program || f.emit_order == g.emit_order)
+                && same_insts_modulo(f, g, &all_same)
+        };
+        // The candidates of each key, by their place in `candidates`.
+        let mut buckets: Vec<SmallVec<[u32; 2]>> = Vec::new();
+        let mut bucket_of = FxHashMap::<u64, u32>::with_capacity_and_hasher(nc, Default::default());
+        for (k, (&id, h)) in candidates.iter().zip(hashes).enumerate() {
             let key = helpers.map_or(h, |d| {
                 let mut hash = FxHasher::default();
                 (h, d.arms[&id].0).hash(&mut hash);
                 hash.finish()
             });
-            let bucket = buckets.entry(key).or_default();
-            if let Some(&gid) = bucket.iter().find(|&&gid| {
-                let rep = groups[gid as usize][0];
-                if helpers.is_some_and(|h| h.arms[&id].0 != h.arms[&rep].0) {
-                    return false;
+            let b = *bucket_of.entry(key).or_insert_with(|| {
+                buckets.push(SmallVec::new());
+                buckets.len() as u32 - 1
+            });
+            buckets[b as usize].push(k as u32);
+        }
+        buckets.retain(|b| b.len() > 1);
+        // The first of the bucket each is the same as: itself, or an earlier one.
+        let firsts = forge_ir::threads::map_ranges(buckets.len(), 8, |r| {
+            let mut out: Vec<(u32, u32)> = Vec::new();
+            for bucket in &buckets[r] {
+                let mut reps: SmallVec<[u32; 4]> = SmallVec::new();
+                for &k in bucket {
+                    match reps.iter().find(|&&rep| same(candidates[k as usize], candidates[rep as usize])) {
+                        Some(&rep) => out.push((k, rep)),
+                        None => reps.push(k),
+                    }
                 }
-                let d = m.decls.func(rep);
-                let g = m.body(rep).unwrap();
-                // A body merged across different inline hints would hand the
-                // call sites of a `never` function to an `always` one (inlined
-                // by the late/tiny pass that runs after this merge), or lose an
-                // `always` one to a `never` representative.
-                (decl.nounwind, decl.noreturn, decl.cold, decl.drop_glue, decl.align, decl.inline)
-                    == (d.nounwind, d.noreturn, d.cold, d.drop_glue, d.align, d.inline)
-                    && decl.target_features == d.target_features
-                    && same_tables(f, g)
-                    && (!pre_late || same_pre_late_facts(f, g))
-                    && (m.decls.whole_program || f.emit_order == g.emit_order)
-                    && same_insts_modulo(f, g, &all_same)
-            }) {
-                class[id.index()] = gid;
-                groups[gid as usize].push(id);
-            } else {
-                let gid = groups.len() as u32;
-                class[id.index()] = gid;
-                groups.push(SmallVec::from_slice(&[id]));
-                bucket.push(gid);
             }
+            out
+        });
+        let mut first: Vec<u32> = (0..nc as u32).collect();
+        for (k, rep) in firsts.into_iter().flatten() {
+            first[k as usize] = rep;
+        }
+        let mut groups: Vec<SmallVec<[FuncId; 2]>> = Vec::new();
+        for (k, &id) in candidates.iter().enumerate() {
+            let gid = if first[k] as usize == k {
+                groups.push(SmallVec::new());
+                groups.len() as u32 - 1
+            } else {
+                class[candidates[first[k] as usize].index()]
+            };
+            class[id.index()] = gid;
+            groups[gid as usize].push(id);
         }
         multi = groups.into_iter().filter(|g| g.len() > 1).collect();
         if multi.is_empty() {

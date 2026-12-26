@@ -1762,14 +1762,15 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
             forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("late module optimization: {e}"));
         }
     }
+    let mut nounwind = None;
     if std::env::var_os("FORGE_NO_FNATTR").is_none() {
         let t0 = timing.then(Instant::now);
-        fnattr::mark_nocapture(module);
+        nounwind = fnattr::mark_nocapture(module);
         record("mark_nocapture", t0);
     }
     if module.decls.whole_program && module.decls.unwind {
         let t0 = timing.then(Instant::now);
-        fnattr::mark_local_nounwind(module);
+        fnattr::mark_local_nounwind(module, nounwind);
         record("mark_local_nounwind", t0);
     }
     if timing {
