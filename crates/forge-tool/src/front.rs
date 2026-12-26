@@ -8294,6 +8294,12 @@ fn run_cargo_traced(
         cmd.env("CARGO_NET_OFFLINE", "true");
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
+    // Windows searches PATH for DLLs. A GNU toolchain's `bin` holds its own
+    // libwinpthread-1.dll, which stops MSYS2's cc1.exe from starting, so build
+    // scripts could not compile C: the toolchain goes last there.
+    #[cfg(windows)]
+    let path = std::env::join_paths(std::env::split_paths(&path).chain(std::iter::once(bin.to_path_buf()))).unwrap_or(path);
+    #[cfg(not(windows))]
     let path = std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path))).unwrap_or(path);
     #[cfg(windows)]
     let native_cache_root: Option<PathBuf> = {
