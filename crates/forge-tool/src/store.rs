@@ -1,7 +1,8 @@
 //! The shared build store (`~/.forge/store` unless `FORGE_STORE` is set).
 //!
 //! ```text
-//! <store>/v2/blobs/ab/<blake3>[.zst]  one file per distinct output content (cold unshared blobs may be zstd-compressed)
+//! <store>/v2/blobs/ab/<blake3>[.zst]  one file per distinct output content (cold unshared blobs may be zstd-compressed;
+//!                                    on Windows volumes that cannot share blocks nearly all are, see `compact.rs`)
 //! <store>/v2/units/ab/<K1>/<K2>         manifest of one compiled unit
 //! <store>/v2/incr/ab/<K1>/<K2>          optional portable incremental session record (mtime = LRU)
 //! <store>/v2/incr-packs/ab/<pack>.zst   solid zstd-compressed workspace incremental session pack
@@ -56,6 +57,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::hash;
 
 mod chunks;
+mod compact;
 
 /// Active on-disk store layout version (`v2` = BLAKE3 content addressing).
 pub(crate) const STORE_VERSION: &str = "v2";
@@ -373,6 +375,8 @@ mod block_clone {
     const FSCTL_SET_INTEGRITY_INFORMATION: u32 = 0x0009_C280;
     const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
     const FSCTL_DUPLICATE_EXTENTS_TO_FILE: u32 = 0x0009_8344;
+    const FSCTL_SET_COMPRESSION: u32 = 0x0009_C040;
+    const COMPRESSION_FORMAT_NONE: u16 = 0;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x0200;
     /// A volume's serial number and whether it shares blocks between
@@ -443,6 +447,13 @@ mod block_clone {
         let abs = std::path::absolute(path).ok()?;
         let dir = abs.ancestors().find_map(|p| super::open_attributes(p).ok())?;
         volume(&dir).ok()
+    }
+
+    /// Has the volume store `file`, open for reading and writing, as it is
+    /// written. Without the attribute, or on a volume that knows none, there
+    /// is nothing to do: a failure only leaves the file larger to write.
+    pub(super) fn clear_ntfs_compression(file: &fs::File) {
+        let _ = control::<_, ()>(file, FSCTL_SET_COMPRESSION, Some(&COMPRESSION_FORMAT_NONE), None);
     }
 
     fn integrity(file: &fs::File) -> io::Result<IntegrityInformation> {
@@ -1754,9 +1765,10 @@ fn compress_and_verify(
     to: fs::File,
     sha: &str,
     expected_size: u64,
+    level: i32,
     buf: &mut Vec<u8>,
 ) -> io::Result<(fs::File, u64)> {
-    let mut encoder = zstd::stream::write::Encoder::new(io::BufWriter::new(to), LOCAL_ZSTD_LEVEL)?;
+    let mut encoder = zstd::stream::write::Encoder::new(io::BufWriter::new(to), level)?;
     encoder.set_pledged_src_size(Some(expected_size))?;
     buf.resize(STREAM_BUF_SIZE, 0);
     let mut hasher = blake3::Hasher::new();
@@ -2876,6 +2888,9 @@ pub struct Store {
     note_exdev: bool,
     /// At most one `exdev` line per `Store` instance.
     exdev_logged: AtomicBool,
+    /// Not `FORGE_STORE_COMPRESS=0`: see [`Store::keeps_compressed`].
+    #[cfg(not(unix))]
+    compress: bool,
     /// The store's volume: its serial number and whether it can share
     /// blocks between files (see [`Store::clone_into`]).
     #[cfg(windows)]
@@ -4090,6 +4105,8 @@ impl Store {
             saw_invalid_data: AtomicBool::new(false),
             note_exdev: true,
             exdev_logged: AtomicBool::new(false),
+            #[cfg(not(unix))]
+            compress: std::env::var_os("FORGE_STORE_COMPRESS").is_none_or(|v| v != "0"),
             #[cfg(windows)]
             store_volume: std::sync::OnceLock::new(),
             #[cfg(windows)]
@@ -4523,6 +4540,10 @@ impl Store {
         let expected_len = verified_data.map(|d| d.len() as u64);
         if let Ok(method) = self.share_existing(file, &blob, sha, expected_len, policy, expected_md) {
             return Ok(method);
+        }
+        #[cfg(windows)]
+        if self.ingest_compressed(file, sha, verified_data)? {
+            return Ok(Method::Copy);
         }
         let tmp = self.tmp_path();
         // Two worktrees can produce the same bytes at once. Keep the first
@@ -5085,6 +5106,10 @@ impl Store {
                 let mut existing = Vec::with_capacity(data.len());
                 f.read_to_end(&mut existing).map(|_| existing)
             }).is_ok_and(|existing| existing == data);
+        // Left compressed, not written again raw.
+        #[cfg(not(unix))]
+        let present = present || self.keeps_compressed(&blob) && fs::symlink_metadata(&blob).is_err()
+            && read_verified_compressed_bytes(&self.compressed_blob_path(sha), sha, Some(data.len() as u64)).is_ok();
         if !present {
             self.write_file(&blob, data)?;
             let _ = fs::remove_file(self.compressed_blob_path(sha));
@@ -5906,8 +5931,13 @@ impl Store {
     ) -> io::Result<StagedOutput> {
         let blob = self.blob_path(&output.sha);
         self.check_parent(&blob)?;
-        let have_raw = match store_file_metadata(&blob, Some(output.size)) {
+        let try_clone = match store_file_metadata(&blob, Some(output.size)) {
             Ok(_) => true,
+            // Read from `<sha>.zst` below. A raw copy in the store would only
+            // cost space: nothing can be cloned from this volume, which
+            // `clone_into` finds out without looking for the file (and notes
+            // when the project is on one that could).
+            Err(e) if is_missing_or_win_delete_pending(&e) && self.keeps_compressed(&dest) => true,
             Err(e) if is_missing_or_win_delete_pending(&e) => {
                 match self.promote_compressed_blob(&output.sha, Some(output.size)) {
                     Ok(PromoteResult::Promoted) => match store_file_metadata(&blob, Some(output.size)) {
@@ -5926,7 +5956,7 @@ impl Store {
         let (tmp, new_file) = loop {
             let tmp = temp_sibling(&dest);
             if tmp == dest { continue; }
-            if have_raw {
+            if try_clone {
                 match with_parent(&tmp, || self.clone_into(&blob, &tmp, &dest)) {
                     Ok(()) => break (tmp, None),
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -7372,11 +7402,11 @@ impl Store {
         let priv_bytes: Option<u64> = None;
 
         let mut tmp_guard = TempFileGuard::new(self.tmp_path());
-        let tmp_file = match self.with_store_parent(&tmp_guard.path, || create_private_file(&tmp_guard.path)) {
+        let tmp_file = match self.with_store_parent(&tmp_guard.path, || compact::create_compressed_file(&tmp_guard.path)) {
             Ok(f) => f,
             Err(_) => return Ok(None),
         };
-        let (tmp_file, zst_len) = match compress_and_verify(&mut blob_file, tmp_file, sha, raw_len, buf) {
+        let (tmp_file, zst_len) = match compress_and_verify(&mut blob_file, tmp_file, sha, raw_len, LOCAL_ZSTD_LEVEL, buf) {
             Ok(res) => res,
             Err(_) => return Ok(None),
         };
@@ -7384,10 +7414,7 @@ impl Store {
         drop(blob_file);
 
         let baseline = priv_bytes.map_or(raw_len, |p| raw_len.min(p));
-        if zst_len == 0
-            || zst_len.saturating_add(MIN_COMPRESS_SAVINGS_BYTES) > baseline
-            || zst_len.saturating_mul(10) > baseline.saturating_mul(9)
-        {
+        if !compact::worth_compressing(baseline, zst_len) {
             return Ok(None);
         }
         let _ = tmp_file.set_modified(blob_mtime);
@@ -8489,8 +8516,9 @@ pub struct Status {
     pub manifest_bytes: u64,
     pub blobs: u64,
     pub blob_bytes: u64,
-    /// Cold unshared blobs stored compressed at rest (`<blake3>.zst`), included
-    /// in `blobs` and `blob_bytes`.
+    /// Blobs stored compressed (`<blake3>.zst`: cold unshared ones, and new
+    /// ones where the store cannot share blocks), included in `blobs` and
+    /// `blob_bytes`.
     pub compressed_blobs: u64,
     pub compressed_blob_bytes: u64,
     /// Cached workspace incremental sessions (`v2/incr/`) and zstd pack
@@ -11006,7 +11034,7 @@ mod tests {
         let r = store.gc(&opts).unwrap();
         assert_eq!((r.units_removed, r.blobs_removed), (0, 0));
         // A size limit evicts least recently used units first.
-        put(&store, &dir, &"d".repeat(64), &"4".repeat(64), "big", &[7u8; 4096]);
+        put(&store, &dir, &"d".repeat(64), &"4".repeat(64), "big", &incompressible_bytes(4096, 7));
         store.touch(&store.unit_dir(&"d".repeat(64)).join("4".repeat(64)));
         let budget = 4096 + 8 + fs::metadata(store.unit_dir(&"d".repeat(64)).join("4".repeat(64))).unwrap().len();
         let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(budget), all: false }).unwrap();
@@ -11264,7 +11292,7 @@ mod tests {
     fn max_size_also_bounds_files_earlier_evictions_left() {
         let dir = test_dir("gc-max-size-orphans");
         let store = Store::open(&dir.join("store")).unwrap();
-        let evicted = put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "evicted", &[1; 4096]);
+        let evicted = put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "evicted", &incompressible_bytes(4096, 1));
         put(&store, &dir, &"b".repeat(64), &"2".repeat(64), "kept", &[2; 64]);
         fs::remove_file(store.unit_dir(&"a".repeat(64)).join("1".repeat(64))).unwrap();
         let live = store.status();
@@ -13083,7 +13111,14 @@ mod tests {
     #[test]
     fn cold_zst_hit_promotes_to_raw_and_handles_gc_lock_contention() {
         let dir = test_dir("cold-zstd-promote");
-        let store = Store::open(&dir.join("store")).unwrap();
+        #[cfg_attr(unix, allow(unused_mut))]
+        let mut store = Store::open(&dir.join("store")).unwrap();
+        // Where the store keeps blobs compressed, no hit promotes one: see
+        // `compact::tests`.
+        #[cfg(not(unix))]
+        {
+            store.compress = false;
+        }
         let cold = SystemTime::now() - COLD_BLOB_AGE - Duration::from_secs(120);
         let data: Vec<u8> = (0..65536).map(|i| ((i / 23) & 0xff) as u8).collect();
         let (manifest, sha) = put_bytes_unit(&store, &"7".repeat(64), &"a".repeat(64), "libpromo.rlib", &data);

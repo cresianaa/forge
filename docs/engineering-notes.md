@@ -1588,6 +1588,20 @@ earlier wrote them all, counts as a library. Those versions read a marked
 manifest as damaged: a miss, which their `gc` drops and their `store
 verify` quarantines.
 
+**A store on NTFS** cannot share blocks with `target/`, so a plain file there
+is a second full copy. Forge writes an output as `v2/blobs/<blake3>.zst`
+instead (zstd level 1, from the bytes it has just hashed), and a hit decodes
+and verifies it straight into `target/`: no plain copy goes back to the
+store. Files under 4 KiB, files that shrink by less than a tenth, and
+`.forge-lto` sidecars, which the plugin opens itself, stay plain. A `.zst`
+file does not take over the NTFS compression attribute of the store's folder:
+compressing it again only costs time. The digests are those of the plain
+bytes, so one store can hold both kinds, and `gc`, its size budget and
+`store status` count what is on disk.
+
+`FORGE_STORE_COMPRESS=0` stores plain files, as on every other volume.
+Nothing of this applies on Unix or where blocks can be shared.
+
 **Security.** Every blob is named by the BLAKE3 digest of its bytes, and every
 manifest records the digest and size of each output, so a hit verifies all
 it restores before anything reaches `target/`: a damaged or tampered entry is

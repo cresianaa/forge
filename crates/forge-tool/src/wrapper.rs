@@ -2690,7 +2690,7 @@ pub(crate) const FRONT_END_ONLY_ENV: &[&str] = &[
     "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_LINKER", HOST_LINKER_ENV, "FORGE_DEV_DYLIB", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES", "FORGE_OFFLINE",
     "FORGE_TURBO",
     "FORGE_WATCH_POLL", "FORGE_DOCKER", "FORGE_REPO", "FORGE_INDEX_URL", "FORGE_ADVISORY_DB_URL", "FORGE_CARGO_INSTALL",
-    "FORGE_STORE_INCR_MAX_SIZE", "__FORGE_FRESH_PROFILE",
+    "FORGE_STORE_INCR_MAX_SIZE", "FORGE_STORE_COMPRESS", "__FORGE_FRESH_PROFILE",
 ];
 
 /// Native PGO: the plugin adds counters to what it compiles.
@@ -20880,6 +20880,7 @@ mod tests {
     fn forge_store_incremental_opt_in_parsing_and_key_exclusion() {
         assert!(!tracks_env("FORGE_STORE_INCREMENTAL"));
         assert!(!tracks_env("FORGE_STORE_INCR_MAX_SIZE"));
+        assert!(!tracks_env("FORGE_STORE_COMPRESS"));
         for on in ["1", "true", "TRUE", "True", "yes", "YES", "on", "ON", " 1 ", " true "] {
             assert!(parse_bool_opt_in(on), "expected opt-in for {on:?}");
         }
