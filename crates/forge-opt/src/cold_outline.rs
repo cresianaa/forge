@@ -352,10 +352,14 @@ fn share_literals(m: &Module, bucket: Vec<Group>, out: &mut Vec<Group>) {
 pub fn run(m: &mut Module) -> bool {
     let funcs: Vec<(FuncId, &Function)> = m.defined_funcs().collect();
     let decls = &m.decls;
-    let mut error_funcs = BitSet::new(decls.funcs.len());
-    for &(fid, f) in &funcs {
+    let fails = forge_ir::threads::map(funcs.len(), |n| {
+        let (fid, f) = funcs[n];
         let d = decls.func(fid);
-        if !d.cold && !d.noreturn && crate::inline::returns_through_cold(f, decls) {
+        !d.cold && !d.noreturn && crate::inline::returns_through_cold(f, decls)
+    });
+    let mut error_funcs = BitSet::new(decls.funcs.len());
+    for (&(fid, _), fails) in funcs.iter().zip(fails) {
+        if fails {
             error_funcs.insert(fid.index());
         }
     }

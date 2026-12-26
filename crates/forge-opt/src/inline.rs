@@ -1677,7 +1677,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         dead_f
     };
     let decls = &m.decls;
-    let sizes: Vec<usize> = (0..nf).map(|f| m.bodies[f].as_ref().map_or(0, code_insts)).collect();
+    let sizes: Vec<usize> = forge_ir::threads::map(nf, |f| m.bodies[f].as_ref().map_or(0, code_insts));
     let family = sccs(nf, &succ);
     let mut family_size = vec![0u32; nf];
     for &c in &family {
@@ -1739,13 +1739,12 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     if level >= OptLevel::O3 {
         // Only functions that call at least one defined callee and can contain
         // a loop can contribute to `loop_called` (queried only on defined funcs).
-        let loop_cands: Vec<usize> = (0..nf)
-            .filter(|&f| {
-                !unreferenced.contains(f)
-                    && !succ[f].is_empty()
-                    && m.bodies[f].as_ref().is_some_and(crate::util::may_have_loops)
-            })
-            .collect();
+        let may_loop = forge_ir::threads::map(nf, |f| {
+            !unreferenced.contains(f)
+                && !succ[f].is_empty()
+                && m.bodies[f].as_ref().is_some_and(crate::util::may_have_loops)
+        });
+        let loop_cands: Vec<usize> = (0..nf).filter(|&f| may_loop[f]).collect();
         let lc_threads = forge_ir::threads::limit().min(loop_cands.len() / 16 + 1);
         if lc_threads <= 1 {
             for f in loop_cands {
@@ -2599,13 +2598,25 @@ fn tiny_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
     // Direct call sites; `u32::MAX` for a function whose address is taken
     // (it stays, whatever happens to its calls).
     let mut sites = vec![0u32; nf];
-    for b in m.bodies.iter().flatten() {
-        for (_, i) in b.layout_insts() {
-            match b.inst(i) {
-                InstData::Call { callee, .. } => sites[callee.index()] = sites[callee.index()].saturating_add(1),
-                InstData::SymbolAddr { sym: Symbol::Func(g), .. } => sites[g.index()] = u32::MAX,
-                _ => {}
+    let walked = forge_ir::threads::map_ranges(nf, 64, |r| {
+        let (mut called, mut addressed) = (Vec::new(), Vec::new());
+        for b in m.bodies[r].iter().flatten() {
+            for (_, i) in b.layout_insts() {
+                match b.inst(i) {
+                    InstData::Call { callee, .. } => called.push(*callee),
+                    InstData::SymbolAddr { sym: Symbol::Func(g), .. } => addressed.push(*g),
+                    _ => {}
+                }
             }
+        }
+        (called, addressed)
+    });
+    for (called, addressed) in walked {
+        for g in called {
+            sites[g.index()] = sites[g.index()].saturating_add(1);
+        }
+        for g in addressed {
+            sites[g.index()] = u32::MAX;
         }
     }
     for d in &m.decls.datas {
@@ -2615,44 +2626,40 @@ fn tiny_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
             }
         }
     }
-    m.bodies
-        .iter()
-        .enumerate()
-        .map(|(i, b)| {
-            let b = b.as_ref()?;
-            let d = &m.decls.funcs[i];
-            let entry = b.entry_block()?;
-            if d.inline == InlineHint::Never || d.linkage == Linkage::Weak || b.sig.variadic_from.is_some() || b.sig != d.sig {
-                return None;
-            }
-            // A call of these marks its block as cold.
-            if d.cold || d.noreturn {
-                return None;
-            }
-            let inst_count = code_insts(b);
-            let max_insts = if d.target_features.is_some() { 2 * FEATURE_LEAF_MAX } else { 2 * TINY_MAX };
-            // Nothing larger is ever looked at.
-            if b.layout.len() > 4 || inst_count > max_insts {
-                return None;
-            }
-            if direct_callees(b).any(|g| g.index() == i) {
-                return None;
-            }
-            let call = 2 + b.block_params(entry).len() / 2;
-            let cost = callee_cost(b, &m.decls, 0, &[]);
-            let vanishes = sites[i] != u32::MAX;
-            let feature_leaf = d.target_features.is_some()
-                && cost <= FEATURE_LEAF_MAX
-                && !crate::util::may_have_loops(b)
-                && calls_only_backend_intrinsics(b, &m.decls)
-                && has_simd_or_intrinsic(b, &m.decls);
-            let fits = feature_leaf
-                || (inst_count <= 2 * TINY_MAX
-                    && (cost <= call + TINY_SLACK
-                        || (vanishes && cost <= TINY_MAX && (cost - call) * sites[i] as usize <= cost + TINY_FUNCTION)));
-            fits.then(|| (b.clone(), feature_leaf))
-        })
-        .collect()
+    forge_ir::threads::map(nf, |i| {
+        let b = m.bodies[i].as_ref()?;
+        let d = &m.decls.funcs[i];
+        let entry = b.entry_block()?;
+        if d.inline == InlineHint::Never || d.linkage == Linkage::Weak || b.sig.variadic_from.is_some() || b.sig != d.sig {
+            return None;
+        }
+        // A call of these marks its block as cold.
+        if d.cold || d.noreturn {
+            return None;
+        }
+        let inst_count = code_insts(b);
+        let max_insts = if d.target_features.is_some() { 2 * FEATURE_LEAF_MAX } else { 2 * TINY_MAX };
+        // Nothing larger is ever looked at.
+        if b.layout.len() > 4 || inst_count > max_insts {
+            return None;
+        }
+        if direct_callees(b).any(|g| g.index() == i) {
+            return None;
+        }
+        let call = 2 + b.block_params(entry).len() / 2;
+        let cost = callee_cost(b, &m.decls, 0, &[]);
+        let vanishes = sites[i] != u32::MAX;
+        let feature_leaf = d.target_features.is_some()
+            && cost <= FEATURE_LEAF_MAX
+            && !crate::util::may_have_loops(b)
+            && calls_only_backend_intrinsics(b, &m.decls)
+            && has_simd_or_intrinsic(b, &m.decls);
+        let fits = feature_leaf
+            || (inst_count <= 2 * TINY_MAX
+                && (cost <= call + TINY_SLACK
+                    || (vanishes && cost <= TINY_MAX && (cost - call) * sites[i] as usize <= cost + TINY_FUNCTION)));
+        fits.then(|| (b.clone(), feature_leaf))
+    })
 }
 
 /// Inlines every call of a [`tiny_callees`] body in `f`. Returns `(changed,
@@ -7049,9 +7056,10 @@ fn elide_empty_calls(m: &mut Module) -> BitSet {
     if !empty.contains(&true) {
         return changed;
     }
-    let mut doomed: SmallVec<[Inst; 4]> = SmallVec::new();
-    for (i, b) in m.bodies.iter_mut().enumerate() {
-        let Some(f) = b else { continue };
+    let elided = forge_ir::threads::map_mut(&mut m.bodies, |_, b| {
+        let Some(f) = b else { return false };
+        let mut elided = false;
+        let mut doomed: SmallVec<[Inst; 4]> = SmallVec::new();
         for bi in 0..f.layout.len() {
             let block = f.layout[bi];
             doomed.clear();
@@ -7072,9 +7080,13 @@ fn elide_empty_calls(m: &mut Module) -> BitSet {
             }
             if !doomed.is_empty() {
                 f.blocks[block.index()].insts.retain(|i| !doomed.contains(i));
-                changed.insert(i);
+                elided = true;
             }
         }
+        elided
+    });
+    for i in (0..elided.len()).filter(|&i| elided[i]) {
+        changed.insert(i);
     }
     changed
 }

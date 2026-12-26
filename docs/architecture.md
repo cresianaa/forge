@@ -48,7 +48,7 @@ Choices that keep it fast:
 - **Rust-only IR.** No generic metadata or debug intrinsics. Unwinding is one terminator (`invoke`) after an ordinary call. Each instruction is a fixed-size enum, and variable-length operands share one pool.
 - **Reuse rustc's MIR optimizer.** rustc already inlines and does GVN and SROA on MIR. Forge's passes handle what MIR cannot: CSE on address arithmetic, inlining after monomorphization, mem2reg after inlining, LICM, bounds-check elimination.
 - **Crate-wide optimization.** Optimized builds use rustc's local-ThinLTO hooks: the CGUs come back unoptimized and are linked into one module, so inlining crosses CGU boundaries and duplicated `#[inline]` bodies are optimized once.
-- **Parallelism.** Each CGU is lowered on rustc's thread pool and compiled on a worker. Functions inside a module are independent, so the backend also fans out per function. Threads come from a jobserver shared by every `forge` build on the machine.
+- **Parallelism.** Each CGU is lowered on rustc's thread pool and compiled on a worker. Functions inside a module are independent, so the backend also fans out per function. Threads come from a jobserver shared by every `forge` build on the machine. The module passes of the optimizer walk the functions on the same threads (`forge_ir::threads::map`) and apply what they found in function order.
 - **Direct encoding.** Instruction selection emits machine instructions that are encoded straight to bytes, with no assembler and no textual round-trip.
 
 Adding a target means writing a new `forge-<isa>` crate that implements `TargetIsa`, plus an object writer in `forge-object` if the format is new. The IR, optimizer, register allocator and rustc frontend are target-independent.

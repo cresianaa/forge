@@ -32,6 +32,22 @@ pub(crate) fn combine_opt_meta<'a>(funcs: impl IntoIterator<Item = &'a Function>
     (cap.unwrap_or(0), size.unwrap_or(OptSize::None))
 }
 
+/// The functions whose address some body of `m` takes, with repetitions.
+pub(crate) fn funcs_by_address(m: &Module) -> Vec<FuncId> {
+    let parts = threads::map_ranges(m.bodies.len(), 64, |r| {
+        let mut found = Vec::new();
+        for f in m.bodies[r].iter().flatten() {
+            for (_, i) in f.layout_insts() {
+                if let InstData::SymbolAddr { sym: Symbol::Func(g), .. } = *f.inst(i) {
+                    found.push(g);
+                }
+            }
+        }
+        found
+    });
+    parts.concat()
+}
+
 /// Whether `callee` is an in-place x86-64 inline assembly call
 /// (`forge_ir::x86_intrinsic::X86_ASM_PREFIX`), which can depend on its
 /// frame/`[rip]` position and requires literal `SymbolAddr` operands for `sym`

@@ -33,6 +33,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -1146,6 +1147,57 @@ pub fn run(max: usize, worker: impl Fn() + Sync) -> usize {
     budget().run(max, worker)
 }
 
+/// `f` of every run of up to `chunk` indices below `n`, on the threads of
+/// [`run`]. The results are in the order of the runs, whatever thread made
+/// them and however many there are.
+pub fn map_ranges<T: Send>(n: usize, chunk: usize, f: impl Fn(Range<usize>) -> T + Sync) -> Vec<T> {
+    let range = |k: usize| k * chunk..((k + 1) * chunk).min(n);
+    let chunks = n.div_ceil(chunk);
+    let threads = limit().min(chunks);
+    if threads <= 1 {
+        return (0..chunks).map(|k| f(range(k))).collect();
+    }
+    let slots: Vec<Mutex<Option<T>>> = (0..chunks).map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    run(threads, || {
+        loop {
+            let k = next.fetch_add(1, Ordering::Relaxed);
+            let Some(slot) = slots.get(k) else { break };
+            let out = f(range(k));
+            *slot.lock().unwrap() = Some(out);
+        }
+    });
+    slots.into_iter().map(|slot| slot.into_inner().unwrap().unwrap()).collect()
+}
+
+/// How many functions a thread takes at once in [`map`] and [`map_mut`]:
+/// most of them are small, and a pass over one takes microseconds.
+const MAP_CHUNK: usize = 64;
+
+/// `f(i)` for every `i` below `n`, in order, computed on the threads of
+/// [`run`]. For per-function (or per-declaration) work of a module pass.
+pub fn map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let mut out = Vec::with_capacity(n);
+    for part in map_ranges(n, MAP_CHUNK, |r| r.map(&f).collect::<Vec<T>>()) {
+        out.extend(part);
+    }
+    out
+}
+
+/// [`map`] of the items of a slice, each of which `f` may change.
+pub fn map_mut<I: Send, T: Send>(items: &mut [I], f: impl Fn(usize, &mut I) -> T + Sync) -> Vec<T> {
+    let n = items.len();
+    let parts: Vec<Mutex<&mut [I]>> = items.chunks_mut(MAP_CHUNK).map(Mutex::new).collect();
+    let mut out = Vec::with_capacity(n);
+    for part in map_ranges(parts.len(), 1, |r| {
+        let mut part = parts[r.start].lock().unwrap();
+        part.iter_mut().enumerate().map(|(k, item)| f(r.start * MAP_CHUNK + k, item)).collect::<Vec<T>>()
+    }) {
+        out.extend(part);
+    }
+    out
+}
+
 /// Runs `f` ahead, on another thread, if the process has one to spare now.
 /// The pools `f` runs count that thread as their calling one.
 pub fn try_spawn<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<JoinHandle<T>> {
@@ -1172,6 +1224,22 @@ mod tests {
 
     fn config_for(vars: &[(&str, &str)], windows: bool) -> Config {
         configure_for(|name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string()), 14, windows)
+    }
+
+    #[test]
+    fn a_map_is_in_the_order_of_its_items() {
+        for n in [0, 1, MAP_CHUNK - 1, MAP_CHUNK, 5 * MAP_CHUNK + 3] {
+            assert_eq!(map(n, |i| i * i), (0..n).map(|i| i * i).collect::<Vec<_>>());
+            let mut items: Vec<usize> = (0..n).collect();
+            let old = map_mut(&mut items, |i, item| {
+                assert_eq!(i, *item);
+                std::mem::replace(item, 2 * i)
+            });
+            assert_eq!(old, (0..n).collect::<Vec<_>>());
+            assert_eq!(items, (0..n).map(|i| 2 * i).collect::<Vec<_>>());
+        }
+        assert_eq!(map_ranges(10, 4, |r| r), [0..4, 4..8, 8..10]);
+        assert_eq!(map_ranges(0, 4, |r| r), []);
     }
 
     /// Runs a pool that wants `max` threads for `items` items of some length;

@@ -1778,15 +1778,15 @@ pub fn remove_datas(m: &mut Module, dead: &BitSet) -> usize {
         true
     });
     let last = next.saturating_sub(1);
-    for body in m.bodies.iter_mut().flatten() {
-        for inst in body.insts.iter_mut() {
+    crate::threads::map_mut(&mut m.bodies, |_, body| {
+        for inst in body.iter_mut().flat_map(|body| &mut body.insts) {
             match inst {
                 crate::InstData::SymbolAddr { sym: Symbol::Data(d), .. } => *d = DataId::new(dmap[d.index()].index().min(last)),
                 crate::InstData::TlsAddr { data } => *data = DataId::new(dmap[data.index()].index().min(last)),
                 _ => {}
             }
         }
-    }
+    });
     n - next
 }
 

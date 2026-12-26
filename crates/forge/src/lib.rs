@@ -408,9 +408,11 @@ fn compile_module_inner<T>(
         ir::verify::verify_module(&module).map_err(|e| Error(format!("after optimization: {e}")))?;
     }
     if module.decls.unwind {
-        for body in module.bodies.iter_mut().flatten() {
-            ir::unwind::split_unwind_edges(body);
-        }
+        ir::threads::map_mut(&mut module.bodies, |_, body| {
+            if let Some(body) = body {
+                ir::unwind::split_unwind_edges(body);
+            }
+        });
     }
     if let Some(sa) = &opts.system_alloc {
         call_system_allocator(&mut module, sa, &opts.import_redirects);

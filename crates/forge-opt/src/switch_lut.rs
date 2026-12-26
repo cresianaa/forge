@@ -373,21 +373,26 @@ impl DataRefInfo {
                 }
             }
         }
-        let mut scan_func = |f: &Function| {
+        let scan_func = |f: &Function, out: &mut Vec<DataId>| {
             for &blk in &f.layout {
-                for &inst in f.block_insts(blk) {
-                    if let Some(id) = inst_data_ref(f.inst(inst))
-                        && id.index() < nd
-                    {
-                        ref_counts[id.index()] = ref_counts[id.index()].saturating_add(1);
-                    }
-                }
+                out.extend(f.block_insts(blk).iter().filter_map(|&inst| inst_data_ref(f.inst(inst))));
             }
         };
-        for f in other_bodies.iter().flatten() {
-            scan_func(f);
+        let mut named = forge_ir::threads::map_ranges(other_bodies.len(), 64, |r| {
+            let mut out = Vec::new();
+            for f in other_bodies[r].iter().flatten() {
+                scan_func(f, &mut out);
+            }
+            out
+        });
+        let mut own = Vec::new();
+        scan_func(cur_func, &mut own);
+        named.push(own);
+        for id in named.into_iter().flatten() {
+            if id.index() < nd {
+                ref_counts[id.index()] = ref_counts[id.index()].saturating_add(1);
+            }
         }
-        scan_func(cur_func);
         Self { ref_counts, aliased, pooled_candidates: Vec::new() }
     }
 

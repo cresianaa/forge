@@ -777,13 +777,13 @@ fn refine_groups(
 /// An unused trailing ABI argument can keep two monomorphizations from
 /// sharing a body. Removing it also saves setup at every direct call.
 fn trim_unused_trailing_params(m: &mut Module, candidates: &[FuncId]) {
-    let mut retained = FxHashMap::default();
-    for &id in candidates {
-        let f = m.bodies[id.index()].as_mut().unwrap();
+    // How many of its parameters a candidate keeps, if not all.
+    let kept: Vec<Option<usize>> = forge_ir::threads::map(candidates.len(), |n| {
+        let f = m.bodies[candidates[n].index()].as_ref().unwrap();
         if f.sig.variadic_from.is_some() || f.sig.params.is_empty() || f.sig.params.iter().any(|p| p.purpose != ArgPurpose::Normal) {
-            continue;
+            return None;
         }
-        let Some(entry) = f.entry_block() else { continue };
+        let entry = f.entry_block()?;
         let mut keep = 0;
         for (_, i) in f.layout_insts() {
             f.for_each_arg(i, |v| {
@@ -797,9 +797,13 @@ fn trim_unused_trailing_params(m: &mut Module, candidates: &[FuncId]) {
                 break;
             }
         }
-        if keep == f.sig.params.len() {
-            continue;
-        }
+        (keep != f.sig.params.len()).then_some(keep)
+    });
+    let mut retained = FxHashMap::default();
+    for (&id, keep) in candidates.iter().zip(kept) {
+        let Some(keep) = keep else { continue };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let entry = f.entry_block().unwrap();
         f.sig.params.truncate(keep);
         f.blocks[entry.index()].params.truncate(keep);
         f.ro_args.retain(|&(k, _)| (k as usize) < keep);
@@ -811,8 +815,8 @@ fn trim_unused_trailing_params(m: &mut Module, candidates: &[FuncId]) {
     if retained.is_empty() {
         return;
     }
-    for (k, body) in m.bodies.iter_mut().enumerate() {
-        let Some(f) = body else { continue };
+    forge_ir::threads::map_mut(&mut m.bodies, |k, body| {
+        let Some(f) = body else { return };
         let mut changed = retained.contains_key(&FuncId::new(k));
         for d in &mut f.insts {
             if let InstData::Call { callee, args } = d
@@ -826,7 +830,7 @@ fn trim_unused_trailing_params(m: &mut Module, candidates: &[FuncId]) {
             crate::dce::dce(f);
             crate::compact::compact(f);
         }
-    }
+    });
 }
 
 struct DispatchHelpers {
@@ -906,13 +910,31 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
     if let Some(h) = &mut dispatch {
         // A second call would lose its own inlining opportunity. Exclude
         // such helpers before refinement, in the same walk as symbol uses.
+        let mut helper = BitSet::new(nf);
+        for id in h.arms.keys() {
+            helper.insert(id.index());
+        }
+        let walked = forge_ir::threads::map_ranges(live_funcs.len(), 64, |r| {
+            let (mut addressed, mut called) = (Vec::new(), Vec::new());
+            for f in &live_funcs[r] {
+                for (_, i) in f.layout_insts() {
+                    match *f.inst(i) {
+                        InstData::SymbolAddr { sym: Symbol::Func(id), .. } => addressed.push(id),
+                        InstData::Call { callee, .. } if helper.contains(callee.index()) => called.push(callee),
+                        _ => {}
+                    }
+                }
+            }
+            (addressed, called)
+        });
         let mut seen = BitSet::new(nf);
-        for f in &live_funcs {
-            for (_, i) in f.layout_insts() {
-                match *f.inst(i) {
-                    InstData::SymbolAddr { sym: Symbol::Func(id), .. } => { address_taken.insert(id.index()); }
-                    InstData::Call { callee, .. } if !seen.insert(callee.index()) => { h.arms.remove(&callee); }
-                    _ => {}
+        for (addressed, called) in walked {
+            for id in addressed {
+                address_taken.insert(id.index());
+            }
+            for callee in called {
+                if !seen.insert(callee.index()) {
+                    h.arms.remove(&callee);
                 }
             }
         }
@@ -964,7 +986,8 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
     let helpers = dispatch.as_ref();
     let allow_thunks = m.decls.whole_program && helpers.is_none();
     let personality = m.decls.personality.or_else(|| m.decls.func_by_name("rust_eh_personality"));
-    let candidates: Vec<_> = m.defined_funcs().filter_map(|(id, f)| {
+    let is_candidate = |i: usize| {
+        let (id, f) = (FuncId::new(i), m.bodies[i].as_ref()?);
         let decl = m.decls.func(id);
         (decl.linkage == Linkage::Local
             && helpers.is_none_or(|h| h.arms.contains_key(&id))
@@ -980,7 +1003,8 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
             && !decl.name.starts_with("__forge_")
             && !keeps_identity(f)
             && decl.sig == f.sig).then_some(id)
-    }).collect();
+    };
+    let candidates: Vec<_> = forge_ir::threads::map(m.bodies.len(), is_candidate).into_iter().flatten().collect();
     if candidates.len() < 2 {
         return;
     }
@@ -1354,13 +1378,13 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
         }
         m.bodies[rep.index()] = Some(rep_body);
     }
-    for f in m.bodies.iter_mut().flatten() {
-        for d in &mut f.insts {
+    forge_ir::threads::map_mut(&mut m.bodies, |_, body| {
+        for d in body.iter_mut().flat_map(|f| &mut f.insts) {
             if let InstData::Call { callee, .. } = d {
                 *callee = canonical[callee.index()];
             }
         }
-    }
+    });
     for (dup, rep) in thunks {
         let d = m.decls.func(dup);
         let old = m.body(dup).unwrap();
@@ -1477,57 +1501,59 @@ fn merge_parameterized(m: &mut Module) -> bool {
 fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, allow_warm: bool) {
     let uses = cached_uses.unwrap_or_else(|| Uses::new(m));
     let musttail = MustTail::new(&m.decls);
-    let candidates: Vec<(FuncId, &Function, &FuncDecl, bool)> = m
-        .defined_funcs()
-        .filter_map(|(id, f)| {
-            let decl = m.decls.func(id);
-            let size_opt = allow_warm || f.opt_size.level() >= 2;
-            let warm_ok = size_opt && f.insts.len() >= 40;
-            let is_cold = uses.cold_func[id.index()];
-            let in_data = uses.in_data.contains(id.index());
-            // Outside `-Oz`, a data-referenced function (vtable or
-            // function-pointer table entry such as `Future::poll` or
-            // `Service::call`) has no direct callers (`uses.warm == 0`), so it
-            // is not cold unless explicitly marked or proven cold. Large table
-            // entries (> MAX_HOT_SHARED_TABLE_INSTS) may still merge outside
-            // warm loops so multi-KB monomorphizations do not bloat `.text`.
-            let cold_only = is_cold || (uses.warm[id.index()] == 0 && (size_opt || !in_data));
-            let large_table_ok = uses.warm[id.index()] == 0 && in_data && f.insts.len() > MAX_HOT_SHARED_TABLE_INSTS;
-            if (!size_opt && is_pgo_hot(f))
-                || !(warm_ok || cold_only || large_table_ok || decl.drop_glue)
-                || (!size_opt
-                    && !cold_only
-                    && decl.drop_glue
-                    && ((f.insts.len() <= MAX_HOT_DROP_ATOMIC_INSTS && has_warm_atomic_rmw(f))
-                        || (in_data && warm_live_insts(f) <= SMALL_SHARED_TABLE_BODY)))
-                || Some(id) == m.decls.personality
-                || decl.name == "rust_eh_personality"
-                || (decl.name.starts_with("__forge_") && !decl.name.starts_with("__forge_cold_"))
-                || decl.name.starts_with("forge.")
-                || crate::is_forge_cold_helper(&decl.name)
-                || uses.calls_self.contains(id.index())
-                || f.insts.len() < 16
-                || decl.sig != f.sig
-                || f.sig.variadic_from.is_some()
-                || f.sig.call_conv != CallConv::default()
-                || f.sig.params.len() >= 7
-                || f.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }))
-                || decl.linkage != Linkage::Local
-                || keeps_identity(f)
-                // Every member becomes a thunk.
-                || musttail.in_body(f)
-            {
-                return None;
-            }
-            let entry = f.entry_block()?;
-            if f.layout.iter().any(|&b| f.successors(b).contains(&entry)) {
-                return None;
-            }
-            let pgo_cold = f.pgo_entry_count == Some(0);
-            let allow_loop_indirect = size_opt || cold_only || pgo_cold;
-            Some((id, f, decl, allow_loop_indirect))
-        })
-        .collect();
+    let defined: Vec<(FuncId, &Function)> = m.defined_funcs().collect();
+    let candidates: Vec<(FuncId, &Function, &FuncDecl, bool)> = forge_ir::threads::map(defined.len(), |n| {
+        let (id, f) = defined[n];
+        let decl = m.decls.func(id);
+        let size_opt = allow_warm || f.opt_size.level() >= 2;
+        let warm_ok = size_opt && f.insts.len() >= 40;
+        let is_cold = uses.cold_func[id.index()];
+        let in_data = uses.in_data.contains(id.index());
+        // Outside `-Oz`, a data-referenced function (vtable or
+        // function-pointer table entry such as `Future::poll` or
+        // `Service::call`) has no direct callers (`uses.warm == 0`), so it
+        // is not cold unless explicitly marked or proven cold. Large table
+        // entries (> MAX_HOT_SHARED_TABLE_INSTS) may still merge outside
+        // warm loops so multi-KB monomorphizations do not bloat `.text`.
+        let cold_only = is_cold || (uses.warm[id.index()] == 0 && (size_opt || !in_data));
+        let large_table_ok = uses.warm[id.index()] == 0 && in_data && f.insts.len() > MAX_HOT_SHARED_TABLE_INSTS;
+        if (!size_opt && is_pgo_hot(f))
+            || !(warm_ok || cold_only || large_table_ok || decl.drop_glue)
+            || (!size_opt
+                && !cold_only
+                && decl.drop_glue
+                && ((f.insts.len() <= MAX_HOT_DROP_ATOMIC_INSTS && has_warm_atomic_rmw(f))
+                    || (in_data && warm_live_insts(f) <= SMALL_SHARED_TABLE_BODY)))
+            || Some(id) == m.decls.personality
+            || decl.name == "rust_eh_personality"
+            || (decl.name.starts_with("__forge_") && !decl.name.starts_with("__forge_cold_"))
+            || decl.name.starts_with("forge.")
+            || crate::is_forge_cold_helper(&decl.name)
+            || uses.calls_self.contains(id.index())
+            || f.insts.len() < 16
+            || decl.sig != f.sig
+            || f.sig.variadic_from.is_some()
+            || f.sig.call_conv != CallConv::default()
+            || f.sig.params.len() >= 7
+            || f.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }))
+            || decl.linkage != Linkage::Local
+            || keeps_identity(f)
+            // Every member becomes a thunk.
+            || musttail.in_body(f)
+        {
+            return None;
+        }
+        let entry = f.entry_block()?;
+        if f.layout.iter().any(|&b| f.successors(b).contains(&entry)) {
+            return None;
+        }
+        let pgo_cold = f.pgo_entry_count == Some(0);
+        let allow_loop_indirect = size_opt || cold_only || pgo_cold;
+        Some((id, f, decl, allow_loop_indirect))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     if candidates.len() < 2 {
         return;
     }
@@ -2280,12 +2306,10 @@ struct Uses {
 impl Uses {
     fn new(m: &Module) -> Self {
         let n = m.decls.funcs.len();
-        let cold_func: Vec<bool> = (0..n)
-            .map(|i| {
-                let d = &m.decls.funcs[i];
-                d.cold || d.noreturn || m.bodies[i].as_ref().is_some_and(|b| crate::inline::returns_through_cold(b, &m.decls))
-            })
-            .collect();
+        let cold_func: Vec<bool> = forge_ir::threads::map(n, |i| {
+            let d = &m.decls.funcs[i];
+            d.cold || d.noreturn || m.bodies[i].as_ref().is_some_and(|b| crate::inline::returns_through_cold(b, &m.decls))
+        });
         let mut u = Uses { referenced: BitSet::new(n), in_data: BitSet::new(n), sites: vec![0; n], warm: vec![0; n], calls_self: BitSet::new(n), tail_targets: BitSet::new(n), cold_func };
         if let Some(id) = m.decls.personality {
             u.referenced.insert(id.index());
@@ -2435,40 +2459,42 @@ impl Uses {
 fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Uses) {
     let uses = Uses::new(m);
     let musttail = MustTail::new(&m.decls);
-    let candidates: Vec<_> = m
-        .defined_funcs()
-        .filter_map(|(id, f)| {
-            let decl = m.decls.func(id);
-            let warm_ok = allow_warm || f.opt_size.level() >= 1;
-            let hot_table = !warm_ok && !uses.cold_func[id.index()] && uses.in_data.contains(id.index());
-            if decl.linkage != Linkage::Local
-                || (decl.name.starts_with("__forge_") && !decl.name.starts_with("__forge_cold_"))
-                || decl.name.starts_with("forge.")
-                || crate::is_forge_cold_helper(&decl.name)
-                || (!warm_ok && is_pgo_hot(f))
-                || (!warm_ok && uses.warm[id.index()] != 0)
-                || (hot_table
-                    && (warm_live_insts(f) <= SMALL_TABLE_BODY
-                        || (f.insts.len() <= MAX_HOT_PARAM_ATOMIC_INSTS && has_warm_atomic_rmw(f))))
-                || uses.calls_self.contains(id.index())
-                || Some(id) == m.decls.personality
-                || decl.name == "rust_eh_personality"
-                || f.insts.len() < MIN_PARAM_INSTS
-                || decl.sig != f.sig
-                || f.sig.variadic_from.is_some()
-                || f.sig.call_conv != CallConv::default()
-                || f.sig.params.len() >= MAX_REG_ARGS
-                || f.entry_block().is_none()
-                || keeps_identity(f)
-                // A member whose address escapes becomes a thunk.
-                || musttail.in_body(f)
-            {
-                return None;
-            }
-            let keep_loop_consts = hot_table && f.insts.len() <= MAX_HOT_PARAM_LOOP_INSTS;
-            Some((id, f, decl, keep_loop_consts))
-        })
-        .collect();
+    let defined: Vec<(FuncId, &Function)> = m.defined_funcs().collect();
+    let candidates: Vec<_> = forge_ir::threads::map(defined.len(), |n| {
+        let (id, f) = defined[n];
+        let decl = m.decls.func(id);
+        let warm_ok = allow_warm || f.opt_size.level() >= 1;
+        let hot_table = !warm_ok && !uses.cold_func[id.index()] && uses.in_data.contains(id.index());
+        if decl.linkage != Linkage::Local
+            || (decl.name.starts_with("__forge_") && !decl.name.starts_with("__forge_cold_"))
+            || decl.name.starts_with("forge.")
+            || crate::is_forge_cold_helper(&decl.name)
+            || (!warm_ok && is_pgo_hot(f))
+            || (!warm_ok && uses.warm[id.index()] != 0)
+            || (hot_table
+                && (warm_live_insts(f) <= SMALL_TABLE_BODY
+                    || (f.insts.len() <= MAX_HOT_PARAM_ATOMIC_INSTS && has_warm_atomic_rmw(f))))
+            || uses.calls_self.contains(id.index())
+            || Some(id) == m.decls.personality
+            || decl.name == "rust_eh_personality"
+            || f.insts.len() < MIN_PARAM_INSTS
+            || decl.sig != f.sig
+            || f.sig.variadic_from.is_some()
+            || f.sig.call_conv != CallConv::default()
+            || f.sig.params.len() >= MAX_REG_ARGS
+            || f.entry_block().is_none()
+            || keeps_identity(f)
+            // A member whose address escapes becomes a thunk.
+            || musttail.in_body(f)
+        {
+            return None;
+        }
+        let keep_loop_consts = hot_table && f.insts.len() <= MAX_HOT_PARAM_LOOP_INSTS;
+        Some((id, f, decl, keep_loop_consts))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     if candidates.len() < 2 {
         return (false, uses);
     }
@@ -2654,7 +2680,8 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
         }
     }
     if !call_rewrites.is_empty() {
-        for f in m.bodies.iter_mut().flatten() {
+        forge_ir::threads::map_mut(&mut m.bodies, |_, body| {
+            let Some(f) = body else { return };
             for bi in 0..f.layout.len() {
                 let b = f.layout[bi];
                 if !f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::Call { callee, .. } if call_rewrites.contains_key(&callee))) {
@@ -2679,7 +2706,7 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
                 }
                 f.blocks[b.index()].insts = new;
             }
-        }
+        });
     }
     for (id, helper, extra_args, returns, fp16, opt_meta) in deferred_thunks {
         let d = m.decls.func(id);

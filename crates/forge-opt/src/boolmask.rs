@@ -26,6 +26,8 @@
 //! runs may be another object's), an indirect call, the parameters of a
 //! function that is exported or whose address is taken.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use forge_ir::*;
 use smallvec::SmallVec;
 
@@ -199,15 +201,41 @@ fn exact_body(m: &Module, i: usize) -> Option<&Function> {
 /// Result lanes, from what is known up: a function that returns what a
 /// callee returned learns it one round after the callee. Every round only
 /// adds lanes proven from lanes already proven, so stopping early is sound.
+///
+/// The first proofs are made on every thread at once, from what is known
+/// before the first round. A proof is a function of what it read of other
+/// functions: a round makes one again only when some of that has changed by
+/// its turn, so the result is that of proving every function in every round.
 fn solve_returns(m: &Module, ret: &mut [RetBool], params: &[u64]) {
+    /// The lanes proven, and what the proof read of each callee.
+    type Proof = (RetBool, SmallVec<[(FuncId, RetBool); 4]>);
+    let prove = |b: &Function, i: usize, ret: &[RetBool]| -> Proof {
+        let read = std::cell::RefCell::new(SmallVec::new());
+        let ret_of = |g: FuncId| {
+            let r = ret[g.index()];
+            let mut read = read.borrow_mut();
+            if !read.contains(&(g, r)) {
+                read.push((g, r));
+            }
+            r
+        };
+        let lanes = ret_bool_of(b, &ret_of, params[i]);
+        (lanes, read.into_inner())
+    };
+    let known = &*ret;
+    let mut proofs: Vec<Option<Proof>> = forge_ir::threads::map(ret.len(), |i| {
+        let b = exact_body(m, i)?;
+        let any_int = b.sig.returns.iter().take(MAX_LANES).any(|r| r.ty.is_int());
+        any_int.then(|| prove(b, i, known))
+    });
     for _ in 0..4 {
         let mut changed = false;
         for i in 0..ret.len() {
-            let Some(b) = exact_body(m, i) else { continue };
-            if b.sig.returns.iter().take(MAX_LANES).all(|r| !r.ty.is_int()) {
-                continue;
+            let Some(proof) = &mut proofs[i] else { continue };
+            if proof.1.iter().any(|&(g, r)| ret[g.index()] != r) {
+                *proof = prove(m.bodies[i].as_ref().unwrap(), i, ret);
             }
-            let lanes = ret_bool_of(b, &|g| ret[g.index()], params[i]) | ret[i];
+            let lanes = proof.0 | ret[i];
             if lanes != ret[i] {
                 ret[i] = lanes;
                 changed = true;
@@ -251,46 +279,52 @@ fn solve_params(m: &Module, ret: &[RetBool]) -> Vec<u64> {
     if let Some(p) = m.decls.personality.or_else(|| m.decls.func_by_name("rust_eh_personality")) {
         cand[p.index()] = 0;
     }
-    for b in m.bodies.iter().flatten() {
-        for (_, i) in b.layout_insts() {
-            if let InstData::SymbolAddr { sym: Symbol::Func(g), .. } = *b.inst(i) {
-                cand[g.index()] = 0;
-            }
-        }
+    for g in crate::util::funcs_by_address(m) {
+        cand[g.index()] = 0;
     }
-    let ret_of = |g: FuncId| ret[g.index()];
-    // Each round only drops facts; it ends when a round drops none.
+    // Each round only drops facts; it ends when a round drops none. What a
+    // call passes is proven from the facts of its caller alone: after the
+    // first round, only the callers that lost some are walked again.
+    let mut callers: Vec<usize> = (0..nf).filter(|&h| m.bodies[h].is_some()).collect();
     loop {
         if cand.iter().all(|&c| c == 0) {
             return cand;
         }
-        let mut next = cand.clone();
-        for (h, b) in m.bodies.iter().enumerate() {
-            let Some(b) = b else { continue };
+        let next: Vec<AtomicU64> = cand.iter().map(|&c| AtomicU64::new(c)).collect();
+        forge_ir::threads::map(callers.len(), |n| {
+            let h = callers[n];
+            let b = m.bodies[h].as_ref().unwrap();
+            let ret_of = |g: FuncId| ret[g.index()];
             let mut prover = Prover::new(b, &ret_of, cand[h]);
             for (_, i) in b.layout_insts() {
                 let InstData::Call { callee, args } = *b.inst(i) else { continue };
-                let want = next[callee.index()];
+                let next = &next[callee.index()];
+                let want = next.load(Ordering::Relaxed);
                 if want == 0 {
                     continue;
                 }
                 let args = b.list(args);
                 if args.len() != m.decls.funcs[callee.index()].sig.params.len() {
-                    next[callee.index()] = 0;
+                    next.store(0, Ordering::Relaxed);
                     continue;
                 }
-                let mut keep = want;
+                let mut drop = 0;
                 for (k, &a) in args.iter().enumerate().take(MAX_PARAMS) {
                     if want >> k & 1 != 0 && !prover.is_bool(a) {
-                        keep &= !(1 << k);
+                        drop |= 1 << k;
                     }
                 }
-                next[callee.index()] = keep;
+                if drop != 0 {
+                    next.fetch_and(!drop, Ordering::Relaxed);
+                }
             }
-        }
+        });
+        let next: Vec<u64> = next.into_iter().map(AtomicU64::into_inner).collect();
         if next == cand {
             return cand;
         }
+        callers.clear();
+        callers.extend((0..nf).filter(|&h| next[h] != cand[h] && m.bodies[h].is_some()));
         cand = next;
     }
 }
@@ -325,13 +359,13 @@ pub fn run(m: &mut Module, touched: &mut BitSet) -> usize {
     if params.iter().any(|&p| p != 0) {
         solve_returns(m, &mut ret, &params);
     }
+    let changed = forge_ir::threads::map_mut(&mut m.bodies, |i, b| {
+        b.as_mut().is_some_and(|b| strip_with(b, &|g| ret[g.index()], params[i]))
+    });
     let mut n = 0;
-    for i in 0..nf {
-        let Some(b) = m.bodies[i].as_mut() else { continue };
-        if strip_with(b, &|g| ret[g.index()], params[i]) {
-            touched.insert(i);
-            n += 1;
-        }
+    for i in (0..nf).filter(|&i| changed[i]) {
+        touched.insert(i);
+        n += 1;
     }
     n
 }
@@ -430,6 +464,57 @@ block0(v0: i64, v1: i64):
 "#;
         let (_, m, n) = run_module(indirect);
         assert_eq!((n, masks(&m, "f")), (0, 1));
+    }
+
+    /// Functions that hand a bool down a chain, longer than what one thread
+    /// walks, and one that gives the first of them `head` (of the `i64` v0).
+    fn param_chain(len: usize, callee_first: bool, head: &str) -> String {
+        let mut funcs: Vec<String> = (0..len)
+            .map(|k| {
+                let rest = if k + 1 < len { format!("call @p{}(v0)", k + 1) } else { "iconst.i8 0".into() };
+                format!("func @p{k}(i8) -> i8 local noinline {{\nblock0(v0: i8):\n  v1 = iconst.i8 1\n  v2 = band v0, v1\n  v3 = {rest}\n  v4 = bxor v2, v3\n  return v4\n}}\n")
+            })
+            .collect();
+        if callee_first {
+            funcs.reverse();
+        }
+        funcs.push(format!("func @f(i64) -> i8 export {{\nblock0(v0: i64):\n  v1 = {head}\n  v2 = call @p0(v1)\n  return v2\n}}\n"));
+        funcs.concat()
+    }
+
+    #[test]
+    fn a_fact_lost_far_away_is_lost_down_the_chain() {
+        for callee_first in [false, true] {
+            let (orig, m, n) = run_module(&param_chain(150, callee_first, "iconst.i8 1"));
+            assert_eq!(n, 150);
+            same_results(&orig, &m, "f", &[vec![Val::i64(0)]]);
+            // (The one call that passes other bits: every link learns it
+            // from the one before, a round later.)
+            let (orig, m, n) = run_module(&param_chain(150, callee_first, "trunc.i8 v0"));
+            assert_eq!(n, 0);
+            assert!((0..150).all(|k| masks(&m, &format!("p{k}")) == 1));
+            same_results(&orig, &m, "f", &[vec![Val::i64(0xf0)], vec![Val::i64(0xf1)]]);
+        }
+    }
+
+    #[test]
+    fn a_result_known_after_its_caller_was_proven_counts() {
+        // `r0` returns what `r1` returns, and so on: proven first with
+        // nothing known of the callee, again once there is.
+        for callee_first in [false, true] {
+            let mut funcs = vec![
+                "func @r0(i64) -> i8 local noinline {\nblock0(v0: i64):\n  v1 = call @r1(v0)\n  return v1\n}\n",
+                "func @r1(i64) -> i8 local noinline {\nblock0(v0: i64):\n  v1 = call @r2(v0)\n  return v1\n}\n",
+                "func @r2(i64) -> i8 local noinline {\nblock0(v0: i64):\n  v1 = icmp eq v0, v0\n  return v1\n}\n",
+            ];
+            if callee_first {
+                funcs.reverse();
+            }
+            funcs.push("func @f(i64) -> i8 export {\nblock0(v0: i64):\n  v1 = call @r0(v0)\n  v2 = iconst.i8 1\n  v3 = band v1, v2\n  return v3\n}\n");
+            let (orig, m, n) = run_module(&funcs.concat());
+            assert_eq!((n, masks(&m, "f")), (1, 0));
+            same_results(&orig, &m, "f", &[vec![Val::i64(5)]]);
+        }
     }
 
     #[test]
