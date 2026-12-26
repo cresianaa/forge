@@ -26,6 +26,9 @@ blake3 = "1"
 [target.'cfg(windows)'.dependencies]
 blake3 = { version = "1", features = ["pure"] }
 
+[target.'cfg(all(windows, target_pointer_width = "64"))'.dependencies]
+libmimalloc-sys = { version = "0.1", default-features = false }
+
 [package.metadata.rust-analyzer]
 rustc_private = true
 
