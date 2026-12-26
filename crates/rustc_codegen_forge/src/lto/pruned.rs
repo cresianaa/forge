@@ -69,7 +69,7 @@ impl Location {
     pub(super) fn read(&self, count: usize) -> Option<Snapshot> {
         let file = std::fs::File::open(&self.path).ok()?;
         let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-        if len < ENVELOPE || len > MAX_PACKED + 64 {
+        if !(ENVELOPE..=MAX_PACKED + 64).contains(&len) {
             return None;
         }
         let mut raw = Vec::with_capacity(len);
