@@ -58,9 +58,11 @@ use crate::hash;
 
 mod chunks;
 mod compact;
+mod unused;
 #[cfg(windows)]
 pub(crate) use compact::find_rmeta;
 pub use compact::Part;
+pub use unused::{UNUSED_AGE, format_age, parse_age, parse_max_age};
 
 /// Active on-disk store layout version (`v2` = BLAKE3 content addressing).
 pub(crate) const STORE_VERSION: &str = "v2";
@@ -3208,13 +3210,16 @@ pub struct StoreConfig {
     /// `store.max_size`: after a build, a store above this many bytes is
     /// collected in the background to 90% of it (see [`Store::auto_gc`]).
     pub max_size: Option<u64>,
+    /// `store.max_age`: after a build, what no build used for this long is
+    /// dropped in the background, however small the store.
+    pub max_age: Option<Duration>,
     /// `store.incr_max_size`: maximum bytes kept in `v2/incr-packs/`
     /// (default: [`DEFAULT_INCR_MAX_BYTES`]; `0` disables incremental pack caching).
     pub incr_max_size: Option<u64>,
     /// `[store.s3]`: optional S3-compatible remote L2 build cache settings.
     pub s3: Option<crate::s3::S3StoreConfig>,
     /// Parse error from `[store.s3]`, kept isolated so `[store]` (`path`,
-    /// `projects`, `max_size`, `incr_max_size`) remains active even if `[store.s3]` is invalid.
+    /// `projects`, `max_size`, `max_age`, `incr_max_size`) remains active even if `[store.s3]` is invalid.
     pub s3_error: Option<String>,
     /// `[build] linker`: optional default linker mode (`auto`, `wild`, `mold`, `lld`, `system`).
     pub build_linker: Option<String>,
@@ -3325,6 +3330,12 @@ fn escape_toml_basic_string(s: &str) -> String {
 }
 
 impl StoreConfig {
+    /// Whether builds collect the store in the background: with a limit on
+    /// its size, or on the age of what is in it.
+    pub fn collects_after_builds(&self) -> bool {
+        self.max_size.is_some() || self.max_age.is_some()
+    }
+
     pub fn parse(text: &str) -> Result<StoreConfig, String> {
         let doc = toml_edit::Document::parse(text).map_err(|e| format!("invalid TOML: {e}"))?;
         let mut cfg = StoreConfig::default();
@@ -3388,6 +3399,17 @@ impl StoreConfig {
                 _ => return Err("`store.max_size` must be a size above 0 such as \"8G\", \"500M\" or a number of bytes".to_string()),
             }
         }
+        if let Some(item) = store_table.get("max_age") {
+            let age = match (item.as_str(), item.as_integer()) {
+                (Some(text), _) => parse_max_age(text),
+                (_, Some(days)) => parse_max_age(&days.to_string()),
+                _ => None,
+            };
+            match age {
+                Some(age) => cfg.max_age = Some(age),
+                None => return Err("`store.max_age` must be an age above 0 such as \"14d\", \"2w\", \"12h\" or a number of days".to_string()),
+            }
+        }
         if let Some(item) = store_table.get("incr_max_size") {
             let bytes = match (item.as_str(), item.as_integer()) {
                 (Some(text), _) => parse_size(text),
@@ -3421,7 +3443,7 @@ impl StoreConfig {
 
     pub fn to_toml(&self) -> String {
         let mut out = String::new();
-        if self.path.is_some() || self.max_size.is_some() || self.incr_max_size.is_some() {
+        if self.path.is_some() || self.max_size.is_some() || self.max_age.is_some() || self.incr_max_size.is_some() {
             out.push_str("[store]\n");
         }
         if let Some(path) = &self.path {
@@ -3429,6 +3451,9 @@ impl StoreConfig {
         }
         if let Some(bytes) = self.max_size {
             let _ = writeln!(out, "max_size = \"{}\"", format_size(bytes));
+        }
+        if let Some(age) = self.max_age {
+            let _ = writeln!(out, "max_age = \"{}\"", format_age(age));
         }
         if let Some(bytes) = self.incr_max_size {
             let _ = writeln!(out, "incr_max_size = \"{}\"", format_size(bytes));
@@ -7056,9 +7081,10 @@ impl Store {
     /// (see [`Store::write_lock`]), so none is a running build's yet. Waits
     /// for the units being stored.
     ///
-    /// Above `max_bytes`, final links ([`Manifest::final_link`]) go first,
-    /// least recently used first, then the other units, whole-program
-    /// objects and quarantined files in one least-recently-used order.
+    /// Above `max_bytes`, what no build used for [`UNUSED_AGE`] goes first:
+    /// units, whole-program objects and quarantined files. Then incremental
+    /// packs, then final links ([`Manifest::final_link`]), then the rest:
+    /// each least recently used first (`unused::eviction_order`).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn gc(&self, opts: &GcOpts) -> io::Result<GcReport> {
         match self.collect(opts, None, None, false)? {
@@ -7319,17 +7345,20 @@ impl Store {
         Err(io::Error::new(io::ErrorKind::WouldBlock, "gc.auto was created and removed concurrently"))
     }
 
-    /// What a build starts in the background with `store.max_size` set: at
-    /// most once per [`AUTO_GC_INTERVAL`], and when the store is above `max`,
-    /// collects it down to [`auto_gc_target`] without waiting for the lock.
+    /// What a build starts in the background with `store.max_size` or
+    /// `store.max_age` set: at most once per [`AUTO_GC_INTERVAL`], and when
+    /// the store is above `max`, collects it down to [`auto_gc_target`]
+    /// without waiting for the lock.
     /// Reclaims the legacy `v1/` beside it either way (see `gc_legacy_v1`).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn auto_gc(&self, max: u64) -> io::Result<AutoGc> {
-        self.auto_gc_with_incr(max, None)
+        self.auto_gc_with_incr(Some(max), None, None)
     }
 
-    /// [`Store::auto_gc`], also applying an explicit incremental pack LRU budget.
-    pub fn auto_gc_with_incr(&self, max: u64, incr_max_bytes: Option<u64>) -> io::Result<AutoGc> {
+    /// [`Store::auto_gc`], also applying an explicit incremental pack LRU
+    /// budget, and dropping what no build used for `max_age` or replaced
+    /// (`unused::old_versions`), also in a store within `max`.
+    pub fn auto_gc_with_incr(&self, max: Option<u64>, max_age: Option<Duration>, incr_max_bytes: Option<u64>) -> io::Result<AutoGc> {
         // Within any budget, and nothing to create the layout for.
         if fs::symlink_metadata(&self.root).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
             gc_legacy_v1(&self.legacy_dir(), SystemTime::now(), &mut GcReport::default());
@@ -7354,11 +7383,12 @@ impl Store {
         }
         // Stamped before the walk: builds that finish meanwhile start none.
         stamp.set_modified(SystemTime::now())?;
-        if self.status().bytes() <= max {
+        let over = max.filter(|&max| self.status().bytes() > max);
+        if over.is_none() && !max_age.is_some_and(|age| self.has_unused(age, SystemTime::now())) {
             gc_legacy_v1(&self.legacy_dir(), SystemTime::now(), &mut GcReport::default());
             return Ok(AutoGc::WithinBudget);
         }
-        let opts = GcOpts { older_than: None, max_bytes: Some(auto_gc_target(max)), all: false };
+        let opts = GcOpts { older_than: max_age, max_bytes: over.map(auto_gc_target), all: false };
         match self.collect(&opts, incr_max_bytes, Some(Duration::ZERO), true)? {
             CollectOutcome::Done(_) => Ok(AutoGc::Collected),
             CollectOutcome::Busy(_) => {
@@ -7560,10 +7590,12 @@ impl Store {
         let mut blob_last_used: HashMap<String, SystemTime> = HashMap::new();
         let mut live_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut non_blob_bytes: u64 = 0;
+        // Not worth compressing: the sweep that follows drops them.
+        let old_versions = if compress_stop_at_budget { self.old_version_manifests(now) } else { Default::default() };
 
         for (path, len, mtime) in self.manifest_entries().filter_map(cache_file) {
             let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
-            if opts.older_than.is_some_and(|limit| age >= limit) {
+            if opts.older_than.is_some_and(|limit| age >= limit) || old_versions.contains(&path) {
                 continue;
             }
             let Some(m) = read_manifest_text(&path).ok().and_then(|s| Manifest::parse(&s)) else {
@@ -7718,7 +7750,7 @@ impl Store {
         opts: &GcOpts,
         incr_max_bytes: Option<u64>,
         mut lock_timeout: Option<Duration>,
-        compress_stop_at_budget: bool,
+        automatic: bool,
     ) -> io::Result<CollectOutcome> {
         let now = SystemTime::now();
         let mut report = GcReport::default();
@@ -7735,8 +7767,9 @@ impl Store {
         // `gc.lock` for sweep/eviction, so shrinking cold blobs can keep units
         // in cache under `max_bytes` without holding `gc.lock` across heavy
         // zstd compression. Skip when deleting everything (`--all` or
-        // `--max-size 0`).
-        if !opts.all && opts.max_bytes != Some(0) {
+        // `--max-size 0`), and in an automatic collection of a store within
+        // its budget.
+        if !opts.all && opts.max_bytes != Some(0) && !(automatic && opts.max_bytes.is_none()) {
             // Share the wait budget between the probe and the sweep. Do not
             // hold the lock during compression or count that work as waiting.
             if let Some(timeout) = lock_timeout {
@@ -7746,7 +7779,7 @@ impl Store {
                 }
                 lock_timeout = Some(timeout.saturating_sub(started.elapsed()));
             }
-            self.compress_cold_blobs_unlocked(opts, now, compress_stop_at_budget, &mut report)?;
+            self.compress_cold_blobs_unlocked(opts, now, automatic, &mut report)?;
         }
         // Fixed lock order: `v2/gc.lock` -> `v2/incr.lock` (never reversed).
         let gc_started = Instant::now();
@@ -7779,6 +7812,8 @@ impl Store {
             path: PathBuf,
             mtime: SystemTime,
             final_link: bool,
+            /// Set for the automatic collection only.
+            artifact: Option<unused::FinalArtifact>,
             len: u64,
             incr: Option<KeptIncr>,
             blobs: Vec<String>,
@@ -7796,6 +7831,7 @@ impl Store {
             }
             if let Some(m) = read_manifest_text(&path).ok().and_then(|s| Manifest::parse(&s)) {
                 let final_link = m.final_link;
+                let artifact = if automatic { unused::FinalArtifact::of(&m) } else { None };
                 let mut blobs = m.into_blob_ids();
                 let mut incr = None;
                 if let Some(ip) = unit_incr_path(&path) {
@@ -7833,7 +7869,7 @@ impl Store {
                         }
                     }
                 }
-                kept.push(KeptUnit { path, mtime, final_link, len, incr, blobs });
+                kept.push(KeptUnit { path, mtime, final_link, artifact, len, incr, blobs });
                 report.bytes_left += len;
             } else {
                 match fs::remove_file(&path) {
@@ -7854,6 +7890,24 @@ impl Store {
                         ));
                     }
                 }
+            }
+        }
+        // Old versions of a final link: each edit of a crate adds one, large
+        // and never used again. From the last on, so `swap_remove` moves only
+        // units already looked at.
+        for at in unused::old_versions(kept.iter().map(|u| (u.artifact.as_ref(), u.mtime)), now).into_iter().rev() {
+            if fs::remove_file(&kept[at].path).is_err() {
+                continue;
+            }
+            let unit = kept.swap_remove(at);
+            report.units_removed += 1;
+            report.bytes_left -= unit.len;
+            report.bytes_freed += unit.len;
+            if let Some(inc) = unit.incr
+                && fs::remove_file(&inc.path).is_ok()
+            {
+                report.bytes_left -= inc.len;
+                report.bytes_freed += inc.len;
             }
         }
         // Whole-program objects (`true`), and quarantined files: evicted by
@@ -8029,10 +8083,10 @@ impl Store {
             }
         }
         if let Some(max) = opts.max_bytes {
-            // Evict optional incremental packs first when `store.max_size`
-            // is tight so compiled libraries and binaries stay cached as long
-            // as possible, then evict final links, then other units and
-            // whole-program objects in LRU order.
+            // Evict what no build used for a week first, then optional
+            // incremental packs so compiled libraries and binaries in use
+            // stay cached as long as possible, then final links, then other
+            // units, whole-program objects and quarantined files in LRU order.
             let mut refs: HashMap<String, (u64, u64)> = HashMap::new();
             let record_ref = |k1: &str| format!("keys/{k1}");
             for unit in &kept {
@@ -8047,38 +8101,43 @@ impl Store {
                 }
             }
             let mut total = refs.values().map(|r| r.1).sum::<u64>() + total_pack_bytes + report.bytes_left;
-            if total > max {
-                let mut pack_order: Vec<(usize, SystemTime, PathBuf)> = kept
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, u)| {
-                        let inc = u.incr.as_ref()?;
-                        (!inc.names.is_empty()).then(|| (idx, inc.mtime, inc.path.clone()))
-                    })
-                    .collect();
-                pack_order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
-                for (idx, _, _) in pack_order {
-                    if total <= max {
-                        break;
-                    }
-                    if let Some(inc) = kept[idx].incr.take() {
-                        if fs::remove_file(&inc.path).is_ok() {
-                            total = total.saturating_sub(inc.len);
-                            report.bytes_left = report.bytes_left.saturating_sub(inc.len);
-                            report.bytes_freed += inc.len;
-                            total = total.saturating_sub(pack_refs.release(&inc.names));
-                        } else {
-                            kept[idx].incr = Some(inc);
+            objects.sort_by_key(|entry| entry.2);
+            kept.sort_by_key(|entry| unused::eviction_order(entry.final_link, entry.mtime, now));
+            let mut objects = objects.into_iter().peekable();
+            let mut units = std::collections::VecDeque::from(std::mem::take(&mut kept));
+            let mut packs_shed = false;
+            while total > max {
+                let object = objects.peek().map(|entry| unused::eviction_order(false, entry.2, now));
+                let unit = units.front().map(|entry| unused::eviction_order(entry.final_link, entry.mtime, now));
+                if !packs_shed && object.into_iter().chain(unit).all(|(group, _)| group > 0) {
+                    packs_shed = true;
+                    let mut pack_order: Vec<(usize, SystemTime, PathBuf)> = units
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, u)| {
+                            let inc = u.incr.as_ref()?;
+                            (!inc.names.is_empty()).then(|| (idx, inc.mtime, inc.path.clone()))
+                        })
+                        .collect();
+                    pack_order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+                    for (idx, _, _) in pack_order {
+                        if total <= max {
+                            break;
+                        }
+                        if let Some(inc) = units[idx].incr.take() {
+                            if fs::remove_file(&inc.path).is_ok() {
+                                total = total.saturating_sub(inc.len);
+                                report.bytes_left = report.bytes_left.saturating_sub(inc.len);
+                                report.bytes_freed += inc.len;
+                                total = total.saturating_sub(pack_refs.release(&inc.names));
+                            } else {
+                                units[idx].incr = Some(inc);
+                            }
                         }
                     }
+                    continue;
                 }
-            }
-            objects.sort_by_key(|entry| entry.2);
-            kept.sort_by_key(|entry| (!entry.final_link, entry.mtime));
-            let mut objects = objects.into_iter().peekable();
-            let mut units = std::mem::take(&mut kept).into_iter().peekable();
-            while total > max {
-                if objects.peek().is_some_and(|object| units.peek().is_none_or(|unit| !unit.final_link && object.2 <= unit.mtime)) {
+                if object.is_some_and(|object| unit.is_none_or(|unit| object <= unit)) {
                     let (path, len, _, is_object) = objects.next().unwrap();
                     if fs::remove_file(&path).is_ok() {
                         total -= len;
@@ -8088,7 +8147,7 @@ impl Store {
                     }
                     continue;
                 }
-                let Some(unit) = units.next() else { break };
+                let Some(unit) = units.pop_front() else { break };
                 if fs::remove_file(&unit.path).is_err() {
                     kept.push(unit);
                     continue;
@@ -8643,11 +8702,12 @@ enum Create {
 pub enum AutoGc {
     /// One started less than [`AUTO_GC_INTERVAL`] ago.
     NotDue,
-    /// The store is within `store.max_size`.
+    /// The store is within `store.max_size`, with nothing older than `store.max_age`.
     WithinBudget,
     /// A build was storing a unit, or another `gc` ran: the next build tries again.
     Busy,
-    /// Brought down to [`auto_gc_target`].
+    /// Brought down to [`auto_gc_target`] if it was above `store.max_size`,
+    /// and rid of what `store.max_age` covers.
     Collected,
 }
 
@@ -11877,6 +11937,312 @@ mod tests {
         fs::create_dir_all(dir.join("no-v2")).unwrap();
         assert!(!Store::new(&dir.join("no-v2")).auto_gc_due());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    const HOUR: u64 = 3600;
+    const DAY: u64 = 24 * HOUR;
+
+    /// Stores unit `n` with one output file `name` holding `content`, last
+    /// used `seconds_ago`. Returns its manifest.
+    fn aged_unit(store: &Store, dir: &Path, n: u64, name: &str, content: &[u8], seconds_ago: u64) -> PathBuf {
+        let (k1, k2) = (format!("{n:064x}"), "1".repeat(64));
+        put(store, dir, &k1, &k2, name, content);
+        let manifest = store.unit_dir(&k1).join(&k2);
+        set_mtime(&manifest, SystemTime::now() - Duration::from_secs(seconds_ago));
+        manifest
+    }
+
+    /// [`aged_unit`] marked as a final link of the crate `app` with the root
+    /// source file `root`.
+    fn aged_final_link(store: &Store, dir: &Path, n: u64, name: &str, root: &str, seconds_ago: u64) -> PathBuf {
+        let manifest = aged_unit(store, dir, n, name, &[n as u8; 1000], 0);
+        let mut m = Manifest::parse(&fs::read_to_string(&manifest).unwrap()).unwrap();
+        m.crate_name = "app".into();
+        m.final_link = true;
+        m.inputs = vec![(root.into(), hash::hex_of(b"root")), (format!("src/{n}.rs"), hash::hex_of(&[n as u8]))];
+        store.write_manifest(&format!("{n:064x}"), &"1".repeat(64), &m).unwrap();
+        set_mtime(&manifest, SystemTime::now() - Duration::from_secs(seconds_ago));
+        manifest
+    }
+
+    /// `store.max_age` after builds: what was not used for that long goes
+    /// though the store is far below `store.max_size`, or has no such limit;
+    /// a file that a newer unit names too stays, and nothing is compressed.
+    #[test]
+    fn auto_gc_drops_what_max_age_covers_in_a_store_below_its_size_limit() {
+        for max in [Some(u64::MAX), None] {
+            let dir = test_dir("gc-auto-max-age");
+            let store = Store::open(&dir.join("store")).unwrap();
+            let max_age = Some(Duration::from_secs(14 * DAY));
+            let shared = [9; 700];
+            let (old, old_sha) = (aged_unit(&store, &dir, 1, "old", &[1; 1000], 15 * DAY), hash::hex_of(&[1; 1000]));
+            let old_sharing = aged_unit(&store, &dir, 2, "old-sharing", &shared, 20 * DAY);
+            let sharing = aged_unit(&store, &dir, 3, "sharing", &shared, 13 * DAY);
+            let recent = aged_unit(&store, &dir, 4, "recent", &[4; 1000], 0);
+            store.write_key_record("serde", &format!("{:064x}", 1), "old record").unwrap();
+            store.write_key_record("serde", &format!("{:064x}", 3), "record").unwrap();
+            // Raw and cold: only a collection that is over its size limit
+            // compresses it.
+            let (cold, cold_sha) = put_bytes_unit(&store, &"c".repeat(64), &"1".repeat(64), "cold", &[5; 100_000]);
+            for path in [&cold, &store.blob_path(&cold_sha)] {
+                set_mtime(path, SystemTime::now() - Duration::from_secs(3 * DAY));
+            }
+            let objects = store.lto_dir().join("deps-key");
+            fs::create_dir_all(&objects).unwrap();
+            fs::create_dir_all(store.quarantine_dir()).unwrap();
+            let (object, new_object) = (objects.join("old.o"), objects.join("new.o"));
+            let (quarantined, new_quarantined) = (store.quarantine_dir().join("blob.1"), store.quarantine_dir().join("blob.2"));
+            for (path, days) in [(&object, 15), (&quarantined, 16), (&new_object, 13), (&new_quarantined, 1)] {
+                fs::write(path, [0; 50]).unwrap();
+                set_mtime(path, SystemTime::now() - Duration::from_secs(days * DAY));
+            }
+            let left = |paths: &[&PathBuf]| paths.iter().filter(|path| path.exists()).count();
+            let covered = [&old, &old_sharing, &object, &quarantined];
+            let newer = [&sharing, &recent, &cold, &new_object, &new_quarantined];
+
+            // Without `max_age`, nothing goes.
+            assert_eq!(store.auto_gc_with_incr(max, None, None).unwrap(), AutoGc::WithinBudget);
+            assert_eq!((left(&covered), left(&newer)), (4, 5));
+
+            // At most once per interval, and never waiting for a build.
+            assert_eq!(store.auto_gc_with_incr(max, max_age, None).unwrap(), AutoGc::NotDue);
+            auto_gc_started(&store, SystemTime::now() - AUTO_GC_INTERVAL);
+            let writer = store.write_lock().unwrap().unwrap();
+            assert_eq!(store.auto_gc_with_incr(max, max_age, None).unwrap(), AutoGc::Busy);
+            drop(writer);
+            assert_eq!((left(&covered), left(&newer)), (4, 5));
+
+            assert_eq!(store.auto_gc_with_incr(max, max_age, None).unwrap(), AutoGc::Collected);
+            assert_eq!((left(&covered), left(&newer)), (0, 5));
+            assert!(store.read_blob(&old_sha).is_err());
+            assert_eq!(store.read_blob(&hash::hex_of(&shared)).unwrap(), shared);
+            assert!(store.blob_path(&cold_sha).is_file());
+            assert_eq!(store.key_records("serde", 10).len(), 1);
+            assert!(store.verify(true).problems.is_empty());
+
+            // Nothing old is left: the next one does not take the lock.
+            auto_gc_started(&store, SystemTime::now() - AUTO_GC_INTERVAL);
+            let writer = store.write_lock().unwrap().unwrap();
+            assert_eq!(store.auto_gc_with_incr(max, max_age, None).unwrap(), AutoGc::WithinBudget);
+            drop(writer);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The age is that of the last use, not of the unit.
+    #[test]
+    fn a_hit_keeps_a_unit_from_max_age() {
+        let dir = test_dir("gc-auto-max-age-hit");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let used = aged_unit(&store, &dir, 1, "used", &[1; 1000], 30 * DAY);
+        let unused = aged_unit(&store, &dir, 2, "unused", &[2; 1000], 30 * DAY);
+        store.touch(&used);
+        assert_eq!(store.auto_gc_with_incr(None, Some(Duration::from_secs(14 * DAY)), None).unwrap(), AutoGc::Collected);
+        assert!(used.exists() && !unused.exists());
+        assert!(store.read_blob(&hash::hex_of(&[1; 1000])).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Each edit stores a new version of a binary or test harness. The
+    /// automatic collection keeps the three used last, and any used within a
+    /// day. Files without Cargo's hash in the name do not say what they are
+    /// a version of, and `forge store gc` goes by age and size alone.
+    #[test]
+    fn auto_gc_keeps_the_last_versions_of_a_final_link() {
+        let dir = test_dir("gc-auto-versions");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let hashed = "app-0123456789abcdef.exe";
+        let ages = |n: u64, name: &str, root: &str, hours: &[u64]| -> Vec<PathBuf> {
+            hours.iter().zip(n..).map(|(hours, n)| aged_final_link(&store, &dir, n, name, root, hours * HOUR)).collect()
+        };
+        let alive = |units: &[PathBuf]| units.iter().map(|unit| unit.exists()).collect::<Vec<_>>();
+        // The fourth last is recent; the fifth and sixth are not.
+        let versions = ages(10, hashed, "src/main.rs", &[60, 1, 20, 50, 3, 2]);
+        // Three are kept however old they are.
+        let idle = ages(20, "app-aaaaaaaaaaaaaaaa.exe", "src/main.rs", &[100, 101, 102, 103]);
+        // The same name for another program.
+        let other = ages(30, hashed, "tests/it/main.rs", &[70, 71, 72]);
+        let unhashed = ages(40, "app.exe", "src/main.rs", &[60, 61, 62, 63, 64]);
+        // No final links: builds reuse these, each under its own key.
+        let libraries: Vec<PathBuf> = (50..55).map(|n| aged_unit(&store, &dir, n, "libapp-0123456789abcdef.rlib", &[n as u8; 1000], 90 * HOUR)).collect();
+        // An old version takes its incremental session along.
+        let session = IncrementalSession {
+            crate_dir: "app-1abc".into(),
+            session_dir: "s-1000-2000-abcdef".into(),
+            payload: IncrementalPayload::V1(vec![IncrementalFile {
+                name: "dep-graph.bin".into(),
+                sha: store.ingest_bytes(&[7; 300]).unwrap(),
+                size: 300,
+            }]),
+        };
+        let (old, k2) = (format!("{:064x}", 10), "1".repeat(64));
+        store.write_incremental(&old, &k2, &session).unwrap();
+
+        // Not by hand, whatever the limits.
+        store.gc(&GcOpts { older_than: Some(Duration::from_secs(30 * DAY)), max_bytes: Some(u64::MAX), all: false }).unwrap();
+        // Not by itself either, without a limit on the age.
+        assert_eq!(store.auto_gc(u64::MAX).unwrap(), AutoGc::WithinBudget);
+        assert_eq!(store.status().units, 23);
+
+        auto_gc_started(&store, SystemTime::now() - AUTO_GC_INTERVAL);
+        let before = store.status().bytes();
+        assert_eq!(store.auto_gc_with_incr(None, Some(Duration::from_secs(14 * DAY)), None).unwrap(), AutoGc::Collected);
+        assert_eq!(alive(&versions), [false, true, true, false, true, true]);
+        assert_eq!(alive(&idle), [true, true, true, false]);
+        assert!(alive(&other).iter().chain(&alive(&unhashed)).chain(&alive(&libraries)).all(|alive| *alive));
+        assert!(!store.incr_path(&old, &k2).exists());
+        for gone in [10, 13, 23] {
+            assert!(store.read_blob(&hash::hex_of(&[gone; 1000])).is_err(), "{gone}");
+        }
+        assert!(store.status().bytes() < before - 3300);
+        assert!(store.verify(true).problems.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Above `store.max_size`, old versions of a final link go before
+    /// anything else, and are not compressed first.
+    #[test]
+    fn auto_gc_over_its_size_limit_starts_with_old_versions() {
+        let dir = test_dir("gc-auto-versions-over");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let name = "app-0123456789abcdef";
+        let versions: Vec<PathBuf> = (1..5).map(|n| aged_final_link(&store, &dir, n, name, "src/main.rs", (24 + n) * HOUR)).collect();
+        // The oldest version, raw and cold.
+        let raw = store.ingest_bytes(&[4; 100_000]).unwrap();
+        let mut m = Manifest::parse(&fs::read_to_string(&versions[3]).unwrap()).unwrap();
+        m.outputs[0] = Output { rel: name.into(), sha: raw.clone(), size: 100_000, exec: true };
+        store.write_manifest(&format!("{:064x}", 4), &"1".repeat(64), &m).unwrap();
+        for path in [&versions[3], &store.blob_path(&raw)] {
+            set_mtime(path, SystemTime::now() - Duration::from_secs(48 * HOUR));
+        }
+        let library = aged_unit(&store, &dir, 9, "lib", &[9; 1000], 6 * DAY);
+        let max = store.status().bytes() - 1;
+
+        let opts = GcOpts { older_than: None, max_bytes: Some(auto_gc_target(max)), all: false };
+        let CollectOutcome::Done(r) = store.collect(&opts, None, Some(Duration::ZERO), true).unwrap() else { panic!("busy") };
+        assert_eq!((r.units_removed, r.blobs_compressed), (1, 0));
+        assert_eq!(r.bytes_left, store.status().bytes());
+        assert!(!versions[3].exists() && versions[..3].iter().all(|unit| unit.exists()) && library.exists());
+        assert!(store.read_blob(&raw).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Above `--max-size`, what no build used for a week goes first, oldest
+    /// first, whatever it is. Only then the binaries and libraries in use.
+    #[test]
+    fn max_size_evicts_what_was_not_used_for_a_week_first() {
+        let dir = test_dir("gc-week-first");
+        let store = Store::open(&dir.join("store")).unwrap();
+        fs::create_dir_all(store.lto_dir().join("deps-key")).unwrap();
+        fs::create_dir_all(store.quarantine_dir()).unwrap();
+        let file = |path: PathBuf, days: u64| {
+            fs::write(&path, [0; 400]).unwrap();
+            set_mtime(&path, SystemTime::now() - Duration::from_secs(days * DAY));
+            path
+        };
+        // In the order they have to go.
+        let order = [
+            file(store.lto_dir().join("deps-key/old.o"), 12),
+            aged_unit(&store, &dir, 1, "lib-old", &[1; 1000], 11 * DAY),
+            aged_final_link(&store, &dir, 2, "app-0123456789abcdef", "src/main.rs", 10 * DAY),
+            file(store.quarantine_dir().join("old.1"), 9),
+            aged_unit(&store, &dir, 3, "lib-week", &[3; 1000], 7 * DAY),
+            aged_final_link(&store, &dir, 4, "app-0123456789abcdef", "src/main.rs", 6 * DAY),
+            aged_final_link(&store, &dir, 5, "app-0123456789abcdef", "src/main.rs", 0),
+            aged_unit(&store, &dir, 6, "lib", &[6; 1000], 6 * DAY),
+            file(store.quarantine_dir().join("new.1"), 5),
+            file(store.lto_dir().join("deps-key/new.o"), 4),
+            aged_unit(&store, &dir, 7, "lib-new", &[7; 1000], 3 * DAY),
+        ];
+        // Each step one byte over takes the next one, and only that.
+        for gone in 0..order.len() {
+            let alive: Vec<bool> = order.iter().map(|entry| entry.exists()).collect();
+            assert_eq!(alive, (0..order.len()).map(|at| at >= gone).collect::<Vec<_>>());
+            let max = store.status().bytes() - 1;
+            let r = store.gc(&GcOpts { older_than: None, max_bytes: Some(max), all: false }).unwrap();
+            assert_eq!(r.bytes_left, store.status().bytes());
+        }
+        assert_eq!(store.status().bytes(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The incremental packs of the crates being edited, which go before any
+    /// compiled unit in use, stay while there is something unused to evict.
+    #[test]
+    fn max_size_evicts_unused_units_before_incremental_packs() {
+        let dir = test_dir("gc-week-before-packs");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let (k1, k2) = (format!("{:064x}", 1), "1".repeat(64));
+        let used = aged_unit(&store, &dir, 1, "used", &[1; 1000], 0);
+        let session = dir.join("dep-graph.bin");
+        fs::write(&session, incompressible_bytes(20_000, 3)).unwrap();
+        let staged = store
+            .stage_incremental_pack(&k1, "used-1abc", "s-1000-2000-abcdef", &[("dep-graph.bin".into(), session, 20_000)], 16 << 20, 0, |_| false)
+            .unwrap()
+            .unwrap();
+        assert!(store.write_incremental_pack(&k1, &k2, staged).unwrap());
+        let unused = aged_unit(&store, &dir, 2, "unused", &[2; 1000], 8 * DAY);
+
+        let gc = || {
+            let max = store.status().bytes() - 1;
+            store.gc(&GcOpts { older_than: None, max_bytes: Some(max), all: false }).unwrap()
+        };
+        assert_eq!(gc().units_removed, 1);
+        assert!(!unused.exists() && store.read_incremental(&k1, &k2).is_some());
+        assert_eq!(gc().units_removed, 0);
+        assert!(used.exists() && store.read_incremental(&k1, &k2).is_none());
+        assert_eq!(store.status().incr_bytes, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `forge store status` counts what no build used for a week: the bytes
+    /// that go with those units, not the files a unit in use names too.
+    #[test]
+    fn unused_units_are_counted_with_the_files_only_they_name() {
+        let dir = test_dir("unused");
+        let store = Store::open(&dir.join("store")).unwrap();
+        aged_unit(&store, &dir, 1, "used", &[1; 1000], 6 * DAY);
+        assert_eq!(store.unused(UNUSED_AGE), (0, 0));
+        let units = [
+            aged_unit(&store, &dir, 2, "sharing", &[1; 1000], 8 * DAY),
+            aged_unit(&store, &dir, 3, "own", &[3; 600], 9 * DAY),
+            aged_unit(&store, &dir, 4, "own-again", &[3; 600], 9 * DAY),
+        ];
+        let manifests: u64 = units.iter().map(|unit| fs::metadata(unit).unwrap().len()).sum();
+        assert_eq!(store.unused(UNUSED_AGE), (3, manifests + 600));
+        // What `gc --older-than 7d` frees.
+        let r = store.gc(&GcOpts { older_than: Some(UNUSED_AGE), max_bytes: None, all: false }).unwrap();
+        assert_eq!((r.units_removed, r.bytes_freed), (3, manifests + 600));
+        assert_eq!(store.unused(UNUSED_AGE), (0, 0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_config_max_age_round_trips_and_validates() {
+        for (text, secs, written) in [
+            ("\"14d\"", 14 * DAY, "14d"),
+            ("\"2w\"", 14 * DAY, "14d"),
+            ("\"12h\"", 12 * HOUR, "12h"),
+            ("\"1.5d\"", 36 * HOUR, "36h"),
+            ("\"0.3h\"", 1080, "0.3h"),
+            ("\"30\"", 30 * DAY, "30d"),
+            ("30", 30 * DAY, "30d"),
+        ] {
+            let cfg = StoreConfig::parse(&format!("[store]\nmax_age = {text}\n")).unwrap();
+            assert_eq!(cfg.max_age, Some(Duration::from_secs(secs)), "{text}");
+            assert_eq!(cfg.to_toml(), format!("[store]\nmax_age = \"{written}\"\n"));
+            assert_eq!(StoreConfig::parse(&cfg.to_toml()).unwrap(), cfg, "{text}");
+            assert!(cfg.collects_after_builds());
+        }
+        for secs in [1, 59, 61, 3601, 100_000, 1_234_567, 315_360_001] {
+            assert_eq!(parse_max_age(&format_age(Duration::from_secs(secs))), Some(Duration::from_secs(secs)));
+        }
+        for bad in ["\"0\"", "0", "-5", "\"-1d\"", "\"soon\"", "\"14m\"", "\"\"", "true", "[1]", "1.5"] {
+            let why = StoreConfig::parse(&format!("[store]\nmax_age = {bad}\n")).unwrap_err();
+            assert!(why.contains("`store.max_age` must be an age above 0 such as \"14d\""), "{bad}: {why}");
+        }
+        assert!(StoreConfig { max_size: Some(1), ..StoreConfig::default() }.collects_after_builds());
+        assert!(!StoreConfig { path: Some("/s".into()), ..StoreConfig::default() }.collects_after_builds());
     }
 
     /// Two builds finishing together both find the store due: the second

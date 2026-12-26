@@ -159,6 +159,7 @@ fn usage_text() -> &'static str {
          \x20                  of --explain-misses builds)\n\
          \x20 forge store config [set [--project [DIR]] PATH | unset [--project [DIR]]]\n\
          \x20 forge store config set --max-size N[K|M|G] | unset --max-size   collect the store after builds\n\
+         \x20 forge store config set --max-age AGE | unset --max-age          drop unused units after builds\n\
          \x20 forge du [DIR]                     real disk use of a target dir\n\
          \x20 forge cache doctor [OPTIONS]       local incremental usage and optional disk budgets (Linux/macOS)\n\
          \x20 forge worktree seed [FROM] [--force]   clone another worktree's dependencies into target (Unix)\n\

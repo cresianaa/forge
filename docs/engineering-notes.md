@@ -1512,7 +1512,7 @@ verify` audits `v2/incr-packs/` and `v2/incr/` independently via streaming zstd
 + BLAKE3 decode and quarantines only damaged incremental packs/records while
 leaving compiled units intact; `forge store gc` acquires `v2/gc.lock` then
 `v2/incr.lock`, enforces `incr_max_size`, sheds optional incremental packs
-before evicting compiled units when `store.max_size` is tight, and sweeps
+before evicting recently used units when `store.max_size` is tight, and sweeps
 orphan records and packs.
 When `CARGO_TARGET_DIR` lies outside the workspace, and always on Windows,
 `--out-dir` stays absolute. The session does not name it: `rustc` only hashes
@@ -1566,13 +1566,12 @@ Drive) do the same. On other filesystems, or across volumes, it degrades to a
 copy. On APFS, a rebuilt output that is
 byte-identical to an existing store blob can share its blocks too. Each
 worktree keeps its own Cargo fingerprints and incremental state.
-`forge store gc` drops units not
-used for 30 days (or, above `--max-size`, the least recently used final
-links first: binaries, test harnesses, examples, benchmarks, `cdylib`s and
-`staticlib`s, which a later build can link again from the libraries still
-stored; then the least recently used of the other units, whole-program
-objects and quarantined files) and
-then the files no unit refers to, however new. It holds the store's lock
+Manual collection drops units unused for 30 days by default. Above
+`--max-size`, entries unused for seven days go first, then optional
+incremental packs, then final links, then everything else. Within each
+group the oldest entry goes first. Whole-program objects and quarantined
+files follow the same order as libraries. The sweep removes files that
+no unit refers to, however new. It holds the store's lock
 (`v2/gc.lock`) while it does, and a build holds it shared from the first
 file of a unit to its manifest, so a file no manifest names is never one a
 build is still storing, and `--max-size` bounds the whole store. A build
@@ -1580,11 +1579,21 @@ never waits for that lock: a unit compiled while `gc` runs is not stored.
 Manual GC waits indefinitely unless `--lock-timeout SECS` is set. Each
 store has its own wait budget, shared by the pre-compression lock probe
 and the sweep. Zero means try once at each point and fail if busy.
+With `max_age = "14d"` under `[store]` or
+`forge store config set --max-age 14d`, automatic collection also runs
+below the size limit or without one. Hits refresh the unit's age. The age
+limit applies separately to the build store and the native object cache.
+When an automatic sweep runs, it can also remove versions of a final link
+unused for at least 24 hours beyond the three most recently used. This
+requires matching crate names, root source paths and output names with
+Cargo hashes. Unhashed output names do not identify a version safely.
+Explicit age and size limits still apply to the three recent versions.
+Manual collection does not apply this version rule.
+
 With `max_size = "8G"` under `[store]` in
 `$FORGE_HOME/config.toml` (`forge store config set --max-size 8G`), a build
 that compiled anything starts `forge store gc --auto` in the background,
-which, when the store is larger, collects it in that same order, final
-links first, down to 90% of that size, so the
+which, when the store is larger, collects it in that same order, down to 90% of that size, so the
 units of the next builds fit without collecting again; it leaves at once if
 a build is storing a unit or another `gc` runs. Whatever the size, it also
 reclaims the legacy `v1/` directories as `forge store gc` does (see

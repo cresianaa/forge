@@ -27,7 +27,7 @@ use crate::install::Json;
 use crate::power::{self, Budget, Host, JobSettings, Jobs, Machine, Mode};
 use crate::scheduler;
 use crate::hash::{self, Hasher};
-use crate::store::{self, GcOpts, Store, human, parse_size};
+use crate::store::{self, GcOpts, Store, human, parse_age, parse_size};
 use crate::wrapper::{ConfigScope, FORGE_TARGETS, HOST_TARGET};
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -4320,7 +4320,7 @@ fn auto_gc_due(roots: &[PathBuf]) -> bool {
 
 /// Runs throttled incremental pack LRU eviction (`v2/incr-packs/` via
 /// `v2/incr.gc`, even when `store.max_size` is unset), and with
-/// `store.max_size` set, starts `forge store gc --auto` on the store the build
+/// `store.max_size` or `store.max_age` set, starts `forge store gc --auto` on the store the build
 /// used without waiting for it. Back-to-back builds start no background
 /// process while within [`store::AUTO_GC_INTERVAL`].
 fn collect_after_build(store_root: &Path) {
@@ -4328,7 +4328,7 @@ fn collect_after_build(store_root: &Path) {
     let incr_max = store::resolve_incr_max_size(&home);
     Store::new(store_root).maybe_gc_incremental(incr_max);
     let Ok(Some((_, cfg))) = store::load_trusted_config_strict(&home) else { return };
-    if cfg.max_size.is_none() || !auto_gc_due(&auto_gc_roots(store_root)) {
+    if !cfg.collects_after_builds() || !auto_gc_due(&auto_gc_roots(store_root)) {
         return;
     }
     let Ok(exe) = std::env::current_exe() else { return };
@@ -9339,22 +9339,6 @@ fn finish(status: std::io::Result<std::process::ExitStatus>) -> i32 {
     }
 }
 
-/// `N[h|d|w]` (hours, days, weeks; days without a unit, fractions allowed).
-fn parse_age(s: &str) -> Option<Duration> {
-    let s = s.trim();
-    let (num, secs) = match s.chars().last()? {
-        'h' => (&s[..s.len() - 1], 3600.0),
-        'd' => (&s[..s.len() - 1], 86400.0),
-        'w' => (&s[..s.len() - 1], 7.0 * 86400.0),
-        _ => (s, 86400.0),
-    };
-    let n: f64 = num.parse().ok()?;
-    if n.is_sign_negative() {
-        return None;
-    }
-    Duration::try_from_secs_f64(n * secs).ok()
-}
-
 fn store_config_usage(to_stderr: bool) {
     let text = "usage:\n  \
         forge store config                                show active store and config file\n  \
@@ -9364,6 +9348,10 @@ fn store_config_usage(to_stderr: bool) {
         forge store config set --max-size <N[K|M|G]>      after a build, collect a store above this size\n  \
         \x20                                                 in the background to 90% of it (store.max_size)\n  \
         forge store config unset --max-size               stop collecting the store after builds\n  \
+        forge store config set --max-age <AGE>            after a build, drop what no build used for this long,\n  \
+        \x20                                                 in the background, whatever the store's size: a number\n  \
+        \x20                                                 of days, or 12h / 2w / 1.5d (store.max_age)\n  \
+        forge store config unset --max-age                keep unused units until the store reaches max_size\n  \
         forge store config set incr-max-size <N[K|M|G]>   set incremental session pack LRU budget\n  \
         \x20                                                 (store.incr_max_size; default: 384 MiB, 0 disables)\n  \
         forge store config get incr-max-size              show active incremental session pack LRU budget\n  \
@@ -9424,6 +9412,39 @@ fn update_max_size(home: &Path, cfg_file: &Path, max_size: Option<u64>) -> i32 {
     match max_size {
         Some(bytes) => println!("store max_size set to {} ({}): builds collect the store in the background above it", store::format_size(bytes), human(bytes)),
         None => println!("removed store max_size"),
+    }
+    0
+}
+
+/// Sets (`Some`) or removes `store.max_age` in `config.toml`.
+fn update_max_age(home: &Path, cfg_file: &Path, max_age: Option<Duration>) -> i32 {
+    if !home.is_absolute() {
+        eprintln!("forge: cannot update {}: FORGE_HOME ({}) must be an absolute path", cfg_file.display(), home.display());
+        return 1;
+    }
+    let mut cfg = match store::load_trusted_config_strict(home) {
+        Ok(Some((_, cfg))) => cfg,
+        Ok(None) => store::StoreConfig::default(),
+        Err(why) => {
+            eprintln!("forge: cannot update {}: {why}", cfg_file.display());
+            return 1;
+        }
+    };
+    if max_age.is_none() && cfg.max_age.is_none() {
+        println!("no store max_age configured");
+        return 0;
+    }
+    if check_s3_preservable(&cfg, cfg_file).is_err() {
+        return 1;
+    }
+    cfg.max_age = max_age;
+    if let Err(e) = store::save_store_config(home, &cfg) {
+        eprintln!("forge: cannot write {}: {e}", cfg_file.display());
+        return 1;
+    }
+    match max_age {
+        Some(age) => println!("store max_age set to {}: builds drop what no build used for that long in the background", store::format_age(age)),
+        None => println!("removed store max_age"),
     }
     0
 }
@@ -9572,6 +9593,18 @@ fn store_config_cmd(args: &[String]) -> i32 {
                 };
                 return update_max_size(&home, &cfg_file, Some(bytes));
             }
+            let max_age = match rest {
+                [flag, age] if flag == "--max-age" => Some(age.as_str()),
+                [flag] if flag.starts_with("--max-age=") => Some(&flag["--max-age=".len()..]),
+                _ => None,
+            };
+            if let Some(age) = max_age {
+                let Some(parsed) = store::parse_max_age(age) else {
+                    eprintln!("forge: invalid age `{age}`: expected a number of days above 0, or hours, days or weeks such as 12h, 14d or 2w");
+                    return 2;
+                };
+                return update_max_age(&home, &cfg_file, Some(parsed));
+            }
             let (project_dir, store_arg) = match rest {
                 [path] if !path.starts_with('-') => (None, path.as_str()),
                 [flag, path] if flag == "--project" && !path.starts_with('-') => (Some("."), path.as_str()),
@@ -9654,6 +9687,11 @@ fn store_config_cmd(args: &[String]) -> i32 {
                 && flag == "--max-size"
             {
                 return update_max_size(&home, &cfg_file, None);
+            }
+            if let [flag] = rest
+                && flag == "--max-age"
+            {
+                return update_max_age(&home, &cfg_file, None);
             }
             if let [key] = rest
                 && matches!(key.as_str(), "incr-max-size" | "--incr-max-size" | "incr_max_size")
@@ -9893,7 +9931,7 @@ pub fn store_cmd(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("-h" | "--help") => {
             println!(
-                "usage: forge store status | gc [--older-than AGE] [--max-size N[K|M|G]] [--all] [--lock-timeout SECS] | verify [--dry-run] | path | config [set [--project [DIR]] PATH | unset [--project [DIR]] | set --max-size N[K|M|G] | unset --max-size | set|get|unset incr-max-size [N[K|M|G]]] | s3 check"
+                "usage: forge store status | gc [--older-than AGE] [--max-size N[K|M|G]] [--all] [--lock-timeout SECS] | verify [--dry-run] | path | config [set [--project [DIR]] PATH | unset [--project [DIR]] | set --max-size N[K|M|G] | unset --max-size | set --max-age AGE | unset --max-age | set|get|unset incr-max-size [N[K|M|G]]] | s3 check"
             );
             println!("       AGE: a number of days, or 12h / 2w / 1.5d (default: 30 days)");
             println!("       forge store explain PACKAGE[@VERSION]   {}", crate::explain::STORE_EXPLAIN_HELP);
@@ -9983,10 +10021,21 @@ pub fn store_cmd(args: &[String]) -> i32 {
             if st.quarantine_bytes > 0 {
                 println!("quarantined      {} (failed verification; collected with units as old)", human(st.quarantine_bytes));
             }
-            if let Ok(Some((_, cfg))) = store::load_trusted_config_strict(&store::forge_home())
-                && let Some(max) = cfg.max_size
-            {
-                println!("max size         {} (store.max_size: collected in the background after builds)", human(max));
+            let (unused, unused_bytes) = store.unused(store::UNUSED_AGE);
+            if unused > 0 {
+                println!(
+                    "unused           {} not used for 7 days ({}; `forge store gc --older-than 7d` removes them)",
+                    counted(unused, "unit", "units"),
+                    human(unused_bytes),
+                );
+            }
+            if let Ok(Some((_, cfg))) = store::load_trusted_config_strict(&store::forge_home()) {
+                if let Some(max) = cfg.max_size {
+                    println!("max size         {} (store.max_size: collected in the background after builds)", human(max));
+                }
+                if let Some(age) = cfg.max_age {
+                    println!("max age          {} (store.max_age: older units are dropped in the background after builds)", store::format_age(age));
+                }
             }
             println!("reused           {}, {:.1} s of rustc skipped", counted(st.hits, "time", "times"), st.hit_ms as f64 / 1000.0);
             if st.backend_reuses > 0 {
@@ -10051,16 +10100,18 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 println!("                 move the store with `forge store config set --project <path>`");
             }
         }
-        // What a build starts in the background when `store.max_size` is
-        // set (see `collect_after_build`). It waits for nothing: a build
+        // What a build starts in the background when `store.max_size` or
+        // `store.max_age` is set (see `collect_after_build`). It waits for nothing: a build
         // storing a unit, or another collection, and it leaves.
         Some("gc") if args[1..] == ["--auto"] => {
             let home = store::forge_home();
             let incr_max = store::resolve_incr_max_size(&home);
             let Ok(Some((_, cfg))) = store::load_trusted_config_strict(&home) else { return 0 };
-            let Some(max) = cfg.max_size else { return 0 };
+            if !cfg.collects_after_builds() {
+                return 0;
+            }
             for root in auto_gc_roots(&root) {
-                if let Err(e) = Store::new(&root).auto_gc_with_incr(max, Some(incr_max)) {
+                if let Err(e) = Store::new(&root).auto_gc_with_incr(cfg.max_size, cfg.max_age, Some(incr_max)) {
                     eprintln!("forge: cannot collect the store at {}: {e}", root.display());
                     return 1;
                 }

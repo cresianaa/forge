@@ -67,6 +67,49 @@ fn seed_unit(store_root: &Path) {
 }
 
 #[test]
+fn max_age_alone_collects_both_stores_and_preserves_other_settings() {
+    let tmp = TempDir::new("max-age");
+    let home = tmp.path().join("home");
+    let run = |args: &[&str]| run_forge(&home, tmp.path(), args, &[]);
+    let ok = |args: &[&str]| {
+        let result = run(args);
+        assert!(result.status.success(), "{}", combined(&result));
+        combined(&result)
+    };
+    ok(&["store", "config", "set", "--max-age", "2w"]);
+    let config = home.join("config.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    assert!(original.contains("max_age = \"14d\""));
+    for invalid in ["0", "1y", "-2d"] {
+        let result = run(&["store", "config", "set", "--max-age", invalid]);
+        assert_eq!(result.status.code(), Some(2));
+        assert!(combined(&result).contains("invalid age"));
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    }
+    let roots = [home.join("store"), home.join("native-cache")];
+    for root in &roots {
+        seed_unit(root);
+        let path = root.join("v2/units/aa").join("a".repeat(64)).join("b".repeat(64));
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(15 * 86400);
+        fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
+    }
+    let status = ok(&["store", "status"]);
+    assert!(status.contains("max age") && status.contains("14d") && status.contains("not used for 7 days"), "{status}");
+    ok(&["store", "gc"]);
+    assert!(roots.iter().all(|root| root.join("v2/units/aa").join("a".repeat(64)).join("b".repeat(64)).exists()));
+    ok(&["store", "gc", "--auto"]);
+    for root in &roots {
+        assert!(!root.join("v2/units/aa").join("a".repeat(64)).join("b".repeat(64)).exists(), "{}", root.display());
+    }
+    ok(&["store", "config", "set", "--max-size", "20G"]);
+    ok(&["store", "config", "set", "--max-age=12h"]);
+    assert!(ok(&["store", "config"]).contains("max_age = \"12h\""));
+    ok(&["store", "config", "unset", "--max-age"]);
+    let final_cfg = fs::read_to_string(config).unwrap();
+    assert!(!final_cfg.contains("max_age") && final_cfg.contains("max_size = \"20G\""));
+}
+
+#[test]
 fn store_config_cli_lifecycle_precedence_and_subcommands() {
     let tmp = TempDir::new("lifecycle");
     let home = tmp.path().join("forge-home");
