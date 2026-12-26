@@ -1,4 +1,6 @@
 #![feature(windows_process_exit_code_from)]
+// (Stable since 1.101.0.)
+#![allow(stable_features)]
 //! `forge` command-line driver.
 //!
 //! Cargo front-end (see `front.rs`, `wrapper.rs`, `store.rs`):
@@ -50,6 +52,7 @@ mod child;
 mod child_job;
 mod deps;
 mod dev_dylib;
+mod dir_digests;
 mod dist;
 mod docker;
 mod doctor;

@@ -126,6 +126,7 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::dir_digests;
 use crate::explain;
 use crate::hash::{self, Hasher};
 use crate::macro_traits::{self, Traits};
@@ -2068,18 +2069,19 @@ fn leb128(mut n: usize) -> Vec<u8> {
 /// (`target/debug`), and the directories they lead to.
 fn links_below<'p>(target_dir: &Path, dirs: impl IntoIterator<Item = &'p Path>) -> BTreeMap<&'p Path, PathBuf> {
     let mut seen = HashSet::new();
-    let mut links = BTreeMap::new();
+    let mut below = Vec::new();
     for dir in dirs {
         // What is above a directory seen before was seen too.
-        for dir in dir.ancestors().take_while(|dir| *dir != target_dir && dir.starts_with(target_dir) && seen.insert(*dir)) {
-            if fs::symlink_metadata(dir).is_ok_and(|md| md.is_symlink())
-                && let Ok(real) = dir.canonicalize()
-            {
-                links.insert(dir, strip_verbatim(&real).to_owned());
-            }
-        }
+        below.extend(dir.ancestors().take_while(|dir| *dir != target_dir && dir.starts_with(target_dir) && seen.insert(*dir)));
     }
-    links
+    // A program has a directory for each of its dependencies here.
+    let workers = file_workers(below.len());
+    let link = |dir: &'p Path| {
+        let is_link = fs::symlink_metadata(dir).is_ok_and(|md| md.is_symlink());
+        let real = is_link.then(|| dir.canonicalize().ok()).flatten()?;
+        Some((dir, strip_verbatim(&real).to_owned()))
+    };
+    parallel_map(below, workers, link, |_| false).into_iter().flatten().flatten().collect()
 }
 
 /// What an output that names the target directory holds: its path as it is
@@ -2928,11 +2930,24 @@ fn tree_state(dir: &Path, memo: Option<&Path>, out_dir: Option<&str>) -> Option<
         Some((format!("tree-{stamp}"), relative))
     };
     let memo_names = memo.and_then(|_| names(&entries));
-    if let (Some(memo), Some((plain_name, relative_name))) = (memo, &memo_names)
-        && let Ok(text) = fs::read_to_string(memo.join(relative_name.as_ref().unwrap_or(plain_name)))
-        && text.len() == 64
-    {
-        return Some((text, true));
+    let worth_a_record = || {
+        let bytes = entries.iter().map(|(_, e)| if let TreeEntry::File(_, Some(id)) = e { id.len } else { 0 }).sum();
+        dir_digests::worth_it(entries.len(), bytes)
+    };
+    if let (Some(memo), Some((plain_name, relative_name))) = (memo, &memo_names) {
+        let name = relative_name.as_ref().unwrap_or(plain_name);
+        if let Ok(text) = fs::read_to_string(memo.join(name))
+            && text.len() == 64
+        {
+            return Some((text, true));
+        }
+        // An earlier build read these files.
+        if worth_a_record()
+            && let Some(digest) = dir_digests::known(name)
+        {
+            let _ = write_artifact_record(&memo.join(name), &digest);
+            return Some((digest, true));
+        }
     }
     let mut plain = Hasher::derive_key("forge store v2 tree content");
     // The same key: a directory with no record and no mention of its own
@@ -2978,9 +2993,12 @@ fn tree_state(dir: &Path, memo: Option<&Path>, out_dir: Option<&str>) -> Option<
         && settled
         && tree_entries(&dir, true).is_some_and(|now| names(&now).as_ref() == Some(&(plain_name.clone(), relative_name.clone())))
     {
-        let _ = write_artifact_record(&memo.join(plain_name), &plain);
-        if let (Some(name), Some(digest)) = (relative_name, &relative) {
-            let _ = write_artifact_record(&memo.join(name), digest);
+        let answers = [(Some(plain_name), Some(&plain)), (relative_name, relative.as_ref())];
+        for (name, digest) in answers.into_iter().filter_map(|(name, digest)| name.zip(digest)) {
+            let _ = write_artifact_record(&memo.join(&name), digest);
+            if worth_a_record() {
+                dir_digests::remember(&name, digest);
+            }
         }
     }
     Some((relative.unwrap_or(plain), complete))
@@ -3415,63 +3433,59 @@ fn hash_library_streaming(
     Some(hasher.finalize().to_hex().to_string())
 }
 
+/// Threads to look at `files` files with: opening one takes Windows 50 µs.
+fn file_workers(files: usize) -> usize {
+    if files < 64 { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get().min(8)) }
+}
+
+fn external_dir_entry(path: PathBuf, need_identity: bool) -> Option<ExternalDirEntry> {
+    let lmd = fs::symlink_metadata(&path).ok()?;
+    let ft = lmd.file_type();
+    let (resolved, md) = if ft.is_dir() {
+        return Some(ExternalDirEntry::Dir);
+    } else if ft.is_symlink() {
+        if fs::metadata(&path).ok()?.is_dir() {
+            return Some(ExternalDirEntry::Dir);
+        }
+        let resolved = fs::canonicalize(&path).ok()?;
+        let md = fs::metadata(&resolved).ok()?;
+        (resolved, md)
+    } else {
+        (path, lmd)
+    };
+    // Never open FIFOs, sockets, or devices.
+    if !md.is_file() {
+        return None;
+    }
+    let id = need_identity.then(|| store::FileIdentity::from_path_with_metadata(&resolved, &md)).flatten();
+    Some(ExternalDirEntry::File { resolved, md: Box::new(md), id })
+}
+
 fn scan_external_lib_entries(
     canon_dir: &Path,
     max_entries: usize,
     max_bytes: u64,
     need_identity: bool,
 ) -> Option<Vec<(OsString, ExternalDirEntry)>> {
-    let mut entries = Vec::new();
-    let mut total_bytes = 0u64;
+    let mut names = Vec::new();
     for entry in fs::read_dir(canon_dir).ok()? {
-        if entries.len() >= max_entries {
+        if names.len() >= max_entries {
             return None;
         }
-        let entry = entry.ok()?;
-        let name = entry.file_name();
-        let path = entry.path();
-        let lmd = fs::symlink_metadata(&path).ok()?;
-        let ft = lmd.file_type();
-        if ft.is_dir() {
-            entries.push((name, ExternalDirEntry::Dir));
-        } else if ft.is_file() {
-            total_bytes = total_bytes.checked_add(lmd.len())?;
-            if total_bytes > max_bytes {
-                return None;
-            }
-            let id = need_identity
-                .then(|| store::FileIdentity::from_path_with_metadata(&path, &lmd))
-                .flatten();
-            entries.push((name, ExternalDirEntry::File { resolved: path, md: Box::new(lmd), id }));
-        } else if ft.is_symlink() {
-            let target_md = fs::metadata(&path).ok()?;
-            if target_md.is_dir() {
-                entries.push((name, ExternalDirEntry::Dir));
-            } else if target_md.is_file() {
-                let resolved = fs::canonicalize(&path).ok()?;
-                let resolved_md = fs::metadata(&resolved).ok()?;
-                if !resolved_md.is_file() {
-                    return None;
-                }
-                total_bytes = total_bytes.checked_add(resolved_md.len())?;
-                if total_bytes > max_bytes {
-                    return None;
-                }
-                let id = need_identity
-                    .then(|| store::FileIdentity::from_path_with_metadata(&resolved, &resolved_md))
-                    .flatten();
-                entries.push((name, ExternalDirEntry::File { resolved, md: Box::new(resolved_md), id }));
-            } else {
-                // Never open FIFOs, sockets, or devices.
-                return None;
-            }
-        } else {
-            // Never open FIFOs, sockets, or devices.
-            return None;
-        }
+        names.push(entry.ok()?.file_name());
     }
-    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    Some(entries)
+    names.sort_unstable();
+    let workers = file_workers(names.len());
+    let look = |name: OsString| external_dir_entry(canon_dir.join(&name), need_identity).map(|entry| (name, entry));
+    let entries = parallel_map(names, workers, look, Option::is_none).into_iter().map(Option::flatten).collect::<Option<Vec<_>>>()?;
+    (library_bytes(&entries)? <= max_bytes).then_some(entries)
+}
+
+fn library_bytes(entries: &[(OsString, ExternalDirEntry)]) -> Option<u64> {
+    entries.iter().try_fold(0u64, |sum, (_, entry)| match entry {
+        ExternalDirEntry::File { md, .. } => sum.checked_add(md.len()),
+        ExternalDirEntry::Dir => Some(sum),
+    })
 }
 
 fn external_dir_stamp(
@@ -3508,28 +3522,92 @@ fn read_memo_digest(memo: Option<&Path>, name: &str) -> Option<String> {
     (text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())).then_some(text)
 }
 
+/// What to file the digest of an external directory under: `apple` for
+/// [`external_lib_dir`], none for [`external_archive_dir`].
+fn external_answer_name(canon_dir: &Path, apple: Option<bool>, entries: &[(OsString, ExternalDirEntry)]) -> Option<String> {
+    let (context, prefix) = match apple {
+        None => ("forge store v2 external archive dir stamp", "extarch"),
+        Some(_) => ("forge store v2 external lib dir stamp", "extlib"),
+    };
+    Some(format!("{prefix}-{}", external_dir_stamp(context, canon_dir, apple, entries)?))
+}
+
+/// A directory outside the target directory, listed once for the rules that
+/// may give it a digest ([`external_archive_dir`], [`external_lib_dir`]).
+struct ExternalDir<'m> {
+    canon: PathBuf,
+    memo: Option<&'m Path>,
+    started: SystemTime,
+    max_entries: usize,
+    max_bytes: u64,
+    entries: Vec<(OsString, ExternalDirEntry)>,
+}
+
+impl<'m> ExternalDir<'m> {
+    /// Enforces the bounds and rejects special files and broken symlinks
+    /// without opening any of them.
+    fn list(dir: &Path, memo: Option<&'m Path>, max_entries: usize, max_bytes: u64) -> Option<ExternalDir<'m>> {
+        let canon = fs::canonicalize(dir).ok()?;
+        let started = SystemTime::now();
+        let entries = scan_external_lib_entries(&canon, max_entries, max_bytes, memo.is_some() || cfg!(unix))?;
+        Some(ExternalDir { canon, memo, started, max_entries, max_bytes, entries })
+    }
+
+    fn answer_name(&self, apple: Option<bool>) -> Option<String> {
+        self.memo.and_then(|_| external_answer_name(&self.canon, apple, &self.entries))
+    }
+
+    fn worth_a_record(&self) -> bool {
+        dir_digests::worth_it(self.entries.len(), library_bytes(&self.entries).unwrap_or(0))
+    }
+
+    /// The digest that this build, or an earlier one, filed under `name`.
+    fn answer(&self, name: Option<&str>) -> Option<String> {
+        let (memo, name) = (self.memo?, name?);
+        read_memo_digest(Some(memo), name).or_else(|| {
+            let digest = dir_digests::known(name).filter(|_| self.worth_a_record())?;
+            let _ = write_artifact_record(&memo.join(name), &digest);
+            Some(digest)
+        })
+    }
+
+    /// Files `digest` under `name`, unless a file was written while it was
+    /// read, or so recently that another write could leave the same times.
+    fn file_answer(&self, name: Option<String>, apple: Option<bool>, digest: &str) {
+        let (Some(memo), Some(name)) = (self.memo, name) else { return };
+        let settled = self.entries.iter().all(|(_, e)| match e {
+            ExternalDirEntry::File { id: Some(id), .. } => id.settled(self.started),
+            ExternalDirEntry::File { id: None, .. } => false,
+            ExternalDirEntry::Dir => true,
+        });
+        if settled
+            && scan_external_lib_entries(&self.canon, self.max_entries, self.max_bytes, true)
+                .is_some_and(|now| external_answer_name(&self.canon, apple, &now).as_ref() == Some(&name))
+        {
+            let _ = write_artifact_record(&memo.join(&name), digest);
+            if self.worth_a_record() {
+                dir_digests::remember(&name, digest);
+            }
+        }
+    }
+}
+
 /// A flat external archive directory can be keyed exactly, preserving the
 /// original `forge store v2 archive dir` digest for directories containing
 /// only regular `ar` archives. Native directories that fail this rule are
 /// handled by [`external_lib_dir`]; other search paths (framework/crate/all)
 /// can contain linker scripts, thin archives with external members, or an
 /// entire SDK, and stay unkeyed so rustc resolves them on each build.
-fn external_archive_dir(dir: &Path, memo: Option<&Path>) -> Option<String> {
-    let canon_dir = fs::canonicalize(dir).ok()?;
-    let started = SystemTime::now();
-    let entries = scan_external_lib_entries(&canon_dir, MAX_EXTERNAL_LIB_ENTRIES, MAX_EXTERNAL_LIB_BYTES, memo.is_some() || cfg!(unix))?;
-    if entries.iter().any(|(_, e)| !matches!(e, ExternalDirEntry::File { .. })) {
+fn external_archive_dir(dir: &ExternalDir) -> Option<String> {
+    if dir.entries.iter().any(|(_, e)| !matches!(e, ExternalDirEntry::File { .. })) {
         return None;
     }
-    let stamp_hex = memo.and_then(|_| external_dir_stamp("forge store v2 external archive dir stamp", &canon_dir, None, &entries));
-    let memo_name = stamp_hex.as_ref().map(|s| format!("extarch-{s}"));
-    if let Some(name) = &memo_name
-        && let Some(digest) = read_memo_digest(memo, name)
-    {
+    let filed_under = dir.answer_name(None);
+    if let Some(digest) = dir.answer(filed_under.as_deref()) {
         return Some(digest);
     }
     // Pass 1: verify every file has the regular `ar` magic before hashing any bytes.
-    for (_, entry) in &entries {
+    for (_, entry) in &dir.entries {
         if let ExternalDirEntry::File { resolved, .. } = entry
             && peek_library_kind(resolved, false) != Some(ExternalLibKind::Archive)
         {
@@ -3538,8 +3616,8 @@ fn external_archive_dir(dir: &Path, memo: Option<&Path>) -> Option<String> {
     }
     // Pass 2: stream-hash every archive without loading full files into RAM.
     let mut h = Hasher::derive_key("forge store v2 archive dir");
-    let mut remaining_bytes = MAX_EXTERNAL_LIB_BYTES;
-    for (name, entry) in &entries {
+    let mut remaining_bytes = dir.max_bytes;
+    for (name, entry) in &dir.entries {
         let ExternalDirEntry::File { resolved, md, id } = entry else {
             return None;
         };
@@ -3549,19 +3627,7 @@ fn external_archive_dir(dir: &Path, memo: Option<&Path>) -> Option<String> {
         h.field(digest);
     }
     let digest = h.hex();
-    let settled = entries.iter().all(|(_, e)| match e {
-        ExternalDirEntry::File { id: Some(id), .. } => id.settled(started),
-        ExternalDirEntry::File { id: None, .. } => false,
-        ExternalDirEntry::Dir => true,
-    });
-    if let (Some(memo), Some(stamp_hex), Some(memo_name)) = (memo, stamp_hex, memo_name)
-        && settled
-        && scan_external_lib_entries(&canon_dir, MAX_EXTERNAL_LIB_ENTRIES, MAX_EXTERNAL_LIB_BYTES, true).is_some_and(|now| {
-            external_dir_stamp("forge store v2 external archive dir stamp", &canon_dir, None, &now).as_deref() == Some(stamp_hex.as_str())
-        })
-    {
-        let _ = write_artifact_record(&memo.join(&memo_name), &digest);
-    }
+    dir.file_answer(filed_under, None, &digest);
     Some(digest)
 }
 
@@ -3579,51 +3645,25 @@ fn external_archive_dir(dir: &Path, memo: Option<&Path>) -> Option<String> {
 /// byte bounds fail closed in Pass 1 before any full file is read so the unit
 /// stays unkeyed. Every library entry is hashed, not only explicit `-l` names,
 /// because native dependencies can be linked from metadata.
-fn external_lib_dir(dir: &Path, apple: bool, memo: Option<&Path>) -> Option<String> {
-    external_lib_dir_with_limits(dir, apple, memo, MAX_EXTERNAL_LIB_ENTRIES, MAX_EXTERNAL_LIB_BYTES)
-}
-
-fn external_lib_dir_with_limits(
-    dir: &Path,
+fn external_lib_dir(
+    dir: &ExternalDir,
     apple: bool,
-    memo: Option<&Path>,
-    max_entries: usize,
-    max_bytes: u64,
-) -> Option<String> {
-    external_lib_dir_with(dir, apple, memo, max_entries, max_bytes, |path, kind, md, id, limit| {
-        hash_library_streaming(path, kind, apple, md, id, limit)
-    })
-}
-
-fn external_lib_dir_with(
-    dir: &Path,
-    apple: bool,
-    memo: Option<&Path>,
-    max_entries: usize,
-    max_bytes: u64,
     mut hash_file: impl FnMut(&Path, ExternalLibKind, &fs::Metadata, Option<store::FileIdentity>, u64) -> Option<String>,
 ) -> Option<String> {
-    let canon_dir = fs::canonicalize(dir).ok()?;
-    let started = SystemTime::now();
-    // Pass 1a: enumerate immediate entries, enforce bounds, and reject special
-    // files or broken symlinks without opening any file.
-    let entries = scan_external_lib_entries(&canon_dir, max_entries, max_bytes, memo.is_some() || cfg!(unix))?;
-    let stamp_hex = memo.and_then(|_| external_dir_stamp("forge store v2 external lib dir stamp", &canon_dir, Some(apple), &entries));
-    let memo_name = stamp_hex.as_ref().map(|s| format!("extlib-{s}"));
-    if let Some(name) = &memo_name
-        && let Some(digest) = read_memo_digest(memo, name)
-    {
+    let filed_under = dir.answer_name(Some(apple));
+    if let Some(digest) = dir.answer(filed_under.as_deref()) {
         return Some(digest);
     }
-    // Pass 1b: inspect only the 8-byte header of every file so any unsupported
+    // Pass 1: inspect only the 8-byte header of every file so any unsupported
     // entry fails closed before reading or hashing any full library file.
+    let entries = &dir.entries;
     let mut kinds = Vec::with_capacity(entries.len());
-    for (_, entry) in &entries {
+    for (_, entry) in entries {
         match entry {
             ExternalDirEntry::Dir => kinds.push(None),
             ExternalDirEntry::File { resolved, .. } => {
                 let kind = peek_library_kind(resolved, apple)?;
-                if kind == ExternalLibKind::Script && !script_names_siblings(resolved, &entries) {
+                if kind == ExternalLibKind::Script && !script_names_siblings(resolved, entries) {
                     return None;
                 }
                 kinds.push(Some(kind));
@@ -3632,7 +3672,7 @@ fn external_lib_dir_with(
     }
     // Pass 2: stream-hash every validated library file.
     let mut h = Hasher::derive_key("forge store v2 external lib dir");
-    let mut remaining_bytes = max_bytes;
+    let mut remaining_bytes = dir.max_bytes;
     for ((name, entry), kind) in entries.iter().zip(kinds) {
         h.field(name.as_encoded_bytes());
         match (entry, kind) {
@@ -3647,21 +3687,7 @@ fn external_lib_dir_with(
         }
     }
     let digest = h.hex();
-    // A file written while it was read, or so recently that another write
-    // could leave the same times, has no answer to remember yet.
-    let settled = entries.iter().all(|(_, e)| match e {
-        ExternalDirEntry::File { id: Some(id), .. } => id.settled(started),
-        ExternalDirEntry::File { id: None, .. } => false,
-        ExternalDirEntry::Dir => true,
-    });
-    if let (Some(memo), Some(stamp_hex), Some(memo_name)) = (memo, stamp_hex, memo_name)
-        && settled
-        && scan_external_lib_entries(&canon_dir, max_entries, max_bytes, true).is_some_and(|now| {
-            external_dir_stamp("forge store v2 external lib dir stamp", &canon_dir, Some(apple), &now).as_deref() == Some(stamp_hex.as_str())
-        })
-    {
-        let _ = write_artifact_record(&memo.join(&memo_name), &digest);
-    }
+    dir.file_answer(filed_under, Some(apple), &digest);
     Some(digest)
 }
 
@@ -3679,7 +3705,7 @@ fn in_winapi_order<'a>(flags: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> 
     flags
 }
 
-/// Validate one rustc `-l` value for [`external_lib_dir_key`]. The external
+/// Validate one rustc `-l` value for [`external_lib_dir`]. The external
 /// native path hashes every immediate library entry in `-L native=` dirs, so
 /// a `-l` that can read a nested path or a verbatim filename must stay
 /// unkeyed. `framework` libraries are resolved via `-F` / `-L framework=`
@@ -3795,15 +3821,27 @@ fn raw_link_args_are_local(inv: &Invocation) -> bool {
 /// attribute in crate metadata or source that is absent from command-line `-l`
 /// flags; such exotic directives are not seen in standard native dependencies
 /// and are not inspected here.
-fn external_lib_dir_key(dir: &Path, inv: &Invocation, memo: Option<&Path>, native: bool) -> Option<String> {
-    if !native
-        || is_system_lib_dir(dir)
-        || inv.hashed.iter().any(|&(flag, value)| flag == "-l" && !explicit_lib_is_local(value))
-        || !raw_link_args_are_local(inv)
-    {
-        return None;
+fn external_lib_rules_apply(dir: &Path, inv: &Invocation, native: bool) -> bool {
+    native
+        && !is_system_lib_dir(dir)
+        && !inv.hashed.iter().any(|&(flag, value)| flag == "-l" && !explicit_lib_is_local(value))
+        && raw_link_args_are_local(inv)
+}
+
+/// The digest of a directory that is neither the system's nor below the
+/// target directory: [`external_archive_dir`]'s, else [`external_lib_dir`]'s.
+fn external_dir_key(dir: &Path, inv: &Invocation, memo: Option<&Path>, native: bool) -> Option<String> {
+    let listed = ExternalDir::list(dir, memo, MAX_EXTERNAL_LIB_ENTRIES, MAX_EXTERNAL_LIB_BYTES)?;
+    let apple = external_lib_rules_apply(dir, inv, native).then(|| inv.effective_target().contains("-apple-"));
+    // Where the second rule has an answer, the first one had none for the
+    // same files. It would open hundreds of them to say so again.
+    if let Some(digest) = apple.and_then(|apple| listed.answer(listed.answer_name(Some(apple)).as_deref())) {
+        return Some(digest);
     }
-    external_lib_dir(dir, inv.effective_target().contains("-apple-"), memo)
+    external_archive_dir(&listed).or_else(|| {
+        let apple = apple?;
+        external_lib_dir(&listed, apple, |path, kind, md, id, limit| hash_library_streaming(path, kind, apple, md, id, limit))
+    })
 }
 
 /// Hash a library search directory into `h`: false when the linker may read
@@ -3812,16 +3850,14 @@ fn external_lib_dir_key(dir: &Path, inv: &Invocation, memo: Option<&Path>, nativ
 /// the lazy explicit-`-l` key ([`system_lib_dir_key`]), and flat external
 /// archive directories keep the exact legacy [`external_archive_dir`] key.
 /// Native search directories (`-L native=` or a linker `-L`) that match
-/// neither use [`external_lib_dir_key`] above; other kinds (framework/crate/all)
-/// stay conservative and return false when the old keys do not apply.
+/// neither use [`external_lib_dir`] where [`external_lib_rules_apply`]; other
+/// kinds (framework/crate/all) stay conservative and return false when the old
+/// keys do not apply.
 fn hash_search_dir(h: &mut Hasher, dir: &Path, paths: &Paths, inv: &Invocation, memo: Option<&Path>, native: bool) -> bool {
     let state = if dir.starts_with(&paths.target_dir) {
         memoized_tree_state(dir, memo)
     } else {
-        system_lib_dir_key(dir, inv)
-            .or_else(|| external_archive_dir(dir, memo))
-            .or_else(|| external_lib_dir_key(dir, inv, memo, native))
-            .map(|digest| (digest, true))
+        system_lib_dir_key(dir, inv).or_else(|| external_dir_key(dir, inv, memo, native)).map(|digest| (digest, true))
     };
     match state {
         Some((digest, complete)) => {
@@ -16650,24 +16686,24 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn external_lib_dir_key_skips_system_directories_when_system_key_bails() {
+    fn external_rules_skip_system_directories_when_system_key_bails() {
         let f = Fixture::new("external-native-system-gate");
         let cmd = format!("{} -l static:+verbatim=/abs/libfoo.a --target=x86_64-unknown-linux-gnu", f.cmdline());
         let inv = parse_invocation(&cmd).unwrap();
         let system = Path::new("/usr/lib");
         assert!(is_system_lib_dir(system));
         assert!(system_lib_dir_key(system, &inv).is_none(), "system keying must bail on +verbatim");
-        assert!(external_lib_dir_key(system, &inv, None, true).is_none(), "new external path must never digest a system dir");
+        assert!(!external_lib_rules_apply(system, &inv, true), "new external path must never digest a system dir");
 
         let dir = f.dir.join("ext-libs");
         fs::create_dir(&dir).unwrap();
         fs::create_dir(dir.join("pkgconfig")).unwrap();
         fs::write(dir.join("libfoo.a"), b"!<arch>\n").unwrap();
-        assert!(external_lib_dir_key(&dir, &inv, None, true).is_none());
+        assert!(!external_lib_rules_apply(&dir, &inv, true));
         let ok = format!("{} --target=x86_64-unknown-linux-gnu", f.cmdline());
         let ok_inv = parse_invocation(&ok).unwrap();
-        assert!(external_lib_dir_key(&dir, &ok_inv, None, false).is_none());
-        assert!(external_lib_dir_key(&dir, &ok_inv, None, true).is_some());
+        assert!(!external_lib_rules_apply(&dir, &ok_inv, false));
+        assert!(external_dir_key(&dir, &ok_inv, None, true).is_some());
     }
 
     #[test]
@@ -16773,6 +16809,23 @@ mod tests {
         assert_eq!(key().0, dylib_changed);
     }
 
+    fn external_lib_dir_of(
+        dir: &Path,
+        apple: bool,
+        memo: Option<&Path>,
+        max_entries: usize,
+        max_bytes: u64,
+        hash_file: impl FnMut(&Path, ExternalLibKind, &fs::Metadata, Option<store::FileIdentity>, u64) -> Option<String>,
+    ) -> Option<String> {
+        external_lib_dir(&ExternalDir::list(dir, memo, max_entries, max_bytes)?, apple, hash_file)
+    }
+
+    fn external_lib_digest(dir: &Path, apple: bool, memo: Option<&Path>) -> Option<String> {
+        external_lib_dir_of(dir, apple, memo, MAX_EXTERNAL_LIB_ENTRIES, MAX_EXTERNAL_LIB_BYTES, |path, kind, md, id, limit| {
+            hash_library_streaming(path, kind, apple, md, id, limit)
+        })
+    }
+
     #[test]
     #[cfg(any(unix, windows))]
     fn external_native_dir_memoizes_until_library_changes() {
@@ -16793,7 +16846,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         let mut hashed_files = 0usize;
-        let first = external_lib_dir_with(
+        let first = external_lib_dir_of(
             &dir,
             false,
             Some(&memo),
@@ -16806,14 +16859,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hashed_files, 2);
-        assert_eq!(first, external_lib_dir(&dir, false, None).unwrap());
+        assert_eq!(first, external_lib_digest(&dir, false, None).unwrap());
         let memo_entries: Vec<_> = fs::read_dir(&memo).unwrap().map(|e| e.unwrap().path()).collect();
         assert_eq!(memo_entries.len(), 1);
         assert!(memo_entries[0].file_name().unwrap().to_str().unwrap().starts_with("extlib-"));
 
         // Second lookup hits the memo without hashing any library files.
         hashed_files = 0;
-        let second = external_lib_dir_with(
+        let second = external_lib_dir_of(
             &dir,
             false,
             Some(&memo),
@@ -16833,24 +16886,24 @@ mod tests {
         let planted = "0".repeat(64);
         fs::write(&memo_entries[0], &planted).unwrap();
         fs::write(pkgconfig.join("libext.pc"), "pc-v2").unwrap();
-        assert_eq!(external_lib_dir(&dir, false, Some(&memo)).unwrap(), planted);
+        assert_eq!(external_lib_digest(&dir, false, Some(&memo)).unwrap(), planted);
 
         // A same-size, same-mtime rewrite of a library invalidates the memo via ctime.
         let archive_mtime = fs::metadata(&archive).unwrap().modified().unwrap();
         fs::write(&archive, b"!<arch>\nv2").unwrap();
         fs::File::options().write(true).open(&archive).unwrap().set_modified(archive_mtime).unwrap();
-        let updated = external_lib_dir(&dir, false, Some(&memo)).unwrap();
+        let updated = external_lib_digest(&dir, false, Some(&memo)).unwrap();
         assert_ne!(updated, planted);
         assert_ne!(updated, first);
-        assert_eq!(updated, external_lib_dir(&dir, false, None).unwrap());
+        assert_eq!(updated, external_lib_digest(&dir, false, None).unwrap());
 
         // A torn/empty memo file is ignored and recomputed cleanly.
         std::thread::sleep(std::time::Duration::from_millis(50));
-        let settled_digest = external_lib_dir(&dir, false, Some(&memo)).unwrap();
+        let settled_digest = external_lib_digest(&dir, false, Some(&memo)).unwrap();
         for entry in fs::read_dir(&memo).unwrap() {
             fs::write(entry.unwrap().path(), "").unwrap();
         }
-        assert_eq!(external_lib_dir(&dir, false, Some(&memo)).unwrap(), settled_digest);
+        assert_eq!(external_lib_digest(&dir, false, Some(&memo)).unwrap(), settled_digest);
 
         // End-to-end `level1_key` populates the session memo directory.
         let _ = fs::remove_dir_all(&memo);
@@ -16859,6 +16912,69 @@ mod tests {
         let (_, _, reason, _) = level1_key(&f.ctx, &inv, "/project", &f.paths, &f.env, &[], true);
         assert_eq!(reason, None);
         assert_eq!(fs::read_dir(&memo).map_or(0, |rd| rd.count()), 1);
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn the_next_build_knows_a_large_library_directory() {
+        let mut f = Fixture::new("external-native-next-build");
+        let records = f.dir.join("records");
+        let external = f.dir.join("ext-libs");
+        let native = Path::new(&f.paths.target_dir).join("native");
+        for dir in [&external, &native] {
+            fs::create_dir_all(dir).unwrap();
+            for k in 0..70 {
+                fs::write(dir.join(format!("lib{k:02}.a")), format!("!<arch>\nv1 {k}")).unwrap();
+            }
+        }
+        // What makes the first rule for an external directory fail.
+        fs::write(external.join("libz.a"), "INPUT(lib00.a lib01.a)").unwrap();
+        let small = f.dir.join("small");
+        fs::create_dir(&small).unwrap();
+        fs::write(small.join("libs.a"), "!<arch>\nsmall").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let cmd = format!(
+            "{} -L native={} -L native={} -L native={} --target=x86_64-unknown-linux-gnu",
+            f.cmdline(), external.display(), native.display(), small.display(),
+        );
+        // Each build has a directory of answers of its own.
+        let mut build = |session: &str| {
+            f.ctx.session = Some(f.dir.join(session));
+            let inv = parse_invocation(&cmd).unwrap();
+            let (key, _, reason, _) = level1_key(&f.ctx, &inv, "/project", &f.paths, &f.env, &[], true);
+            assert_eq!(reason, None);
+            key
+        };
+        let plain = build("without");
+        dir_digests::tests::with_records(&records, || {
+            assert_eq!(build("first"), plain);
+            let kept = || fs::read_dir(&records).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>();
+            assert_eq!(kept().len(), 2, "one for each large directory");
+            assert_eq!(build("second"), plain);
+
+            // Other digests in the records make another key: the second build
+            // did not read the libraries.
+            for record in kept() {
+                let text = fs::read_to_string(&record).unwrap();
+                let digest = text.trim_end().rsplit('\t').next().unwrap();
+                fs::write(&record, text.replace(digest, &"0".repeat(64))).unwrap();
+            }
+            assert_ne!(build("third"), plain);
+
+            // A library of the same size and time is another one.
+            for dir in [&external, &native] {
+                let file = dir.join("lib07.a");
+                let modified = fs::metadata(&file).unwrap().modified().unwrap();
+                fs::write(&file, "!<arch>\nv2 7").unwrap();
+                fs::File::options().write(true).open(&file).unwrap().set_modified(modified).unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let changed = build("fourth");
+            assert_ne!(changed, plain);
+            assert_eq!(build("fifth"), changed);
+            assert_eq!(dir_digests::tests::without_records(|| build("sixth")), changed);
+        });
     }
 
     #[test]
@@ -16879,7 +16995,7 @@ mod tests {
         fs::write(&unsupported, br#"{"version": 1}"#).unwrap();
 
         let mut hashed_files = 0usize;
-        let result = external_lib_dir_with(
+        let result = external_lib_dir_of(
             &dir,
             false,
             Some(&memo),
@@ -16901,7 +17017,7 @@ mod tests {
         assert_eq!(fs::read_dir(&memo).map_or(0, |rd| rd.count()), 0);
 
         fs::remove_file(&unsupported).unwrap();
-        let result = external_lib_dir_with(
+        let result = external_lib_dir_of(
             &dir,
             false,
             None,
@@ -16956,7 +17072,7 @@ mod tests {
         fs::write(dir.join("libtwo.a"), b"!<arch>\nv1").unwrap();
         let script = |text: &str| {
             fs::write(dir.join("liball.a"), text).unwrap();
-            external_lib_dir(&dir, false, None)
+            external_lib_digest(&dir, false, None)
         };
         let both = script("INPUT(\nlibone.a\nlibtwo.a\n)\n").unwrap();
         // The script and what it names are both in the key.
@@ -16990,7 +17106,7 @@ mod tests {
         fs::write(byte_dir.join("libb.so"), &dylib).unwrap();
 
         let mut hashed_files = 0usize;
-        let over_bytes = external_lib_dir_with(
+        let over_bytes = external_lib_dir_of(
             &byte_dir,
             false,
             None,
@@ -17004,7 +17120,7 @@ mod tests {
         assert!(over_bytes.is_none());
         assert_eq!(hashed_files, 0, "byte bound must fail closed in Pass 1 before hashing");
 
-        let within_bytes = external_lib_dir_with(
+        let within_bytes = external_lib_dir_of(
             &byte_dir,
             false,
             None,

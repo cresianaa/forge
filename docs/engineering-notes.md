@@ -1630,8 +1630,8 @@ manifest as damaged, as with `final-link` above.
 `FORGE_STORE_COMPRESS=0` stores plain files, one per output, as on every other
 volume. Nothing of this applies on Unix or where blocks can be shared.
 
-**What a hit on Windows does not do again.** Two things only depend on the
-bytes of a file, and were worked out by every unit that met it:
+**What a hit on Windows does not do again.** Three things only depend on the
+bytes of files, and were worked out by every unit that met them:
 
 * Whether a proc-macro is pure (see "Limits" below). For `x86_64-pc-windows-gnu`
   that is a walk through its code (`pe_reach.rs`), 75 ms of CPU for each.
@@ -1649,6 +1649,13 @@ bytes of a file, and were worked out by every unit that met it:
   (`.forge-ids/<file>.digest`, with the stamp). Both need a file that had
   settled before it was read, as any stamp does: one written less than 20 ms
   before is read each time, since another write could leave the same stamp.
+* The digest of a large library directory (`-L native=`). It is in the key of
+  each unit that links, and the units of one build tell each other, but the
+  next build read the files again: 50 MB in 1400 of them with `winapi` among
+  the dependencies of a GNU target. `$FORGE_HOME/cache/library-dirs/`
+  (`dir_digests.rs`) keeps the digest of a directory of 64 files or 4 MiB and
+  more, under a name made of the paths, sizes, times and identities of all of
+  them. Above 256 records the older half goes.
 
 Builds that take everything from the store, five to seven alternating runs,
 Ryzen 5 5600, NTFS: 111 `check` units, 14 of them proc-macros, go from 5.1 to
