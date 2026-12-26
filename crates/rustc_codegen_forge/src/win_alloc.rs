@@ -15,6 +15,13 @@
 //! else on the process heap, stay blocks of that heap: a block is freed and
 //! resized by the allocator that made it.
 //!
+//! What Windows is given to keep and to free later must come from its own
+//! heap. rustc hands over no such block: `std` and rustc only lend strings to
+//! Windows, and what Windows allocates it is asked to free.
+//!
+//! For MinGW only: there, mimalloc has no hooks of its own (see
+//! [`on_thread_event`]).
+//!
 //! `FORGE_NO_MIMALLOC=1` leaves the process heap in place. What is compiled
 //! does not depend on it.
 
@@ -28,18 +35,25 @@ unsafe extern "C" {
     fn mi_is_in_heap_region(p: *const c_void) -> bool;
     fn mi_thread_done();
     fn _mi_auto_process_init();
+    fn _mi_is_main_thread() -> bool;
 }
 
 /// Gives back what a thread that ends still holds. mimalloc hooks into the
 /// end of threads, and into the start of the process, in a way only MSVC
-/// compiles; this and [`install`] do both for MinGW. (Doing either twice is
-/// harmless.)
+/// compiles; this and [`install`] do both for MinGW.
+///
+/// Not for the thread that started mimalloc: its data is not made again. The
+/// next thread that mimalloc takes for the first one (it goes by the address of
+/// a thread's block of system data, which Windows uses again) goes on with it.
 unsafe extern "system" fn on_thread_event(_module: *mut c_void, reason: u32, _reserved: *mut c_void) {
     const DLL_THREAD_DETACH: u32 = 3;
-    if reason == DLL_THREAD_DETACH && REAL_ALLOC.load(Ordering::Relaxed) != 0 {
-        // SAFETY: the ending thread itself; what it still frees after this
-        // is freed as another thread's memory.
-        unsafe { mi_thread_done() };
+    // SAFETY: the ending thread itself; what it still frees after this is
+    // freed as another thread's memory. (Before mimalloc has started, every
+    // thread is the first one.)
+    unsafe {
+        if reason == DLL_THREAD_DETACH && !_mi_is_main_thread() {
+            mi_thread_done();
+        }
     }
 }
 
@@ -157,35 +171,53 @@ unsafe fn import_slots(module: *mut u8, name: &CStr) -> Vec<*mut usize> {
     slots
 }
 
-/// Stores `address` in the import table entry `slot`.
-///
-/// # Safety
-/// `slot` is an entry of a loaded image, and `address` a function that can
-/// stand in for the one it holds, from any thread, from now on.
-unsafe fn redirect(slot: *mut usize, address: usize) -> bool {
-    const PAGE_READWRITE: u32 = 4;
-    let mut old = 0;
-    // SAFETY: the entry is mapped, aligned, and only read as a whole word.
-    unsafe {
-        if VirtualProtect(slot.cast(), size_of::<usize>(), PAGE_READWRITE, &mut old) == 0 {
-            return false;
+/// Import table entries that can be written, until this is dropped.
+struct Writable(Vec<(*mut usize, u32)>);
+
+impl Writable {
+    /// All of `slots`, or none.
+    ///
+    /// # Safety
+    /// They are entries of a loaded image, which stays loaded.
+    unsafe fn new(slots: impl IntoIterator<Item = *mut usize>) -> Option<Self> {
+        const PAGE_READWRITE: u32 = 4;
+        let mut writable = Self(Vec::new());
+        for slot in slots {
+            let mut old = 0;
+            // SAFETY: the entry is mapped.
+            if unsafe { VirtualProtect(slot.cast(), size_of::<usize>(), PAGE_READWRITE, &mut old) } == 0 {
+                return None;
+            }
+            writable.0.push((slot, old));
         }
-        AtomicUsize::from_ptr(slot).store(address, Ordering::Release);
-        VirtualProtect(slot.cast(), size_of::<usize>(), old, &mut old);
+        Some(writable)
     }
-    true
+}
+
+impl Drop for Writable {
+    fn drop(&mut self) {
+        // The last one first: entries share pages, and only the first of a
+        // page saw its own protection. (A page this fails for stays
+        // writable, which nothing depends on.)
+        for &(slot, protection) in self.0.iter().rev() {
+            let mut old = 0;
+            // SAFETY: as in `new`.
+            unsafe { VirtualProtect(slot.cast(), size_of::<usize>(), protection, &mut old) };
+        }
+    }
 }
 
 /// The loaded image of `rustc_driver`, which this plugin imports: the one
 /// that has the allocator of both.
 fn driver_image() -> Option<*mut u8> {
-    // The image an address is in, with no reference taken to it.
-    const FROM_ADDRESS: u32 = 4 | 2;
+    // The image an address is in, which is never to be unloaded: rustc keeps
+    // calling into it.
+    const FROM_ADDRESS_AND_PIN: u32 = 4 | 1;
     let mut plugin = std::ptr::null_mut();
     // SAFETY: any address may be asked about; the image this code is in
     // stays loaded, and so does what it imports.
     unsafe {
-        if GetModuleHandleExW(FROM_ADDRESS, driver_image as *const c_void, &mut plugin) == 0 || plugin.is_null() {
+        if GetModuleHandleExW(FROM_ADDRESS_AND_PIN, driver_image as *const c_void, &mut plugin) == 0 || plugin.is_null() {
             return None;
         }
         let (driver, ..) = imports(plugin).into_iter().find(|(dll, ..)| dll.to_bytes().starts_with(b"rustc_driver"))?;
@@ -217,6 +249,9 @@ pub(crate) fn install() {
             if slots.iter().any(|s| s.is_empty()) {
                 return;
             }
+            // From here on nothing can fail: a table with only some of the
+            // entries changed would be neither this nor that.
+            let Some(_writable) = Writable::new(slots.iter().flatten().copied()) else { return };
             // Until this has run, mimalloc takes the C runtime for not
             // started: it then looks its options up in the environment each
             // time it reads one.
@@ -227,9 +262,8 @@ pub(crate) fn install() {
             }
             for ((_, _, new), slots) in functions.iter().zip(&slots) {
                 for &slot in slots {
-                    if !redirect(slot, *new) {
-                        return;
-                    }
+                    // (Aligned, and read as a whole word by other threads.)
+                    AtomicUsize::from_ptr(slot).store(*new, Ordering::Release);
                 }
             }
         }
@@ -251,8 +285,25 @@ mod tests {
         let mut before: Vec<u32> = (0..1000).collect();
         let dropped = vec![7u8; 100];
         let old = !ours(before.as_ptr());
+        // By a thread that ends. mimalloc takes a later one for it, which gets
+        // the same place in memory: here one of the first 32 (unless a thread
+        // of another test does).
+        std::thread::spawn(install).join().unwrap();
         install();
-        install();
+        for _ in 0..8 {
+            let barrier = std::sync::Barrier::new(32);
+            let work = || {
+                barrier.wait();
+                let boxes: Vec<Box<u32>> = (0..2000).map(Box::new).collect();
+                boxes.iter().map(|b| **b).sum::<u32>()
+            };
+            std::thread::scope(|scope| {
+                let threads = [(); 32].map(|()| scope.spawn(work));
+                for thread in threads {
+                    assert_eq!(thread.join().unwrap(), 1999 * 1000);
+                }
+            });
+        }
         drop(dropped);
         if old {
             // A block of the old heap grows, and shrinks, in the old heap.
@@ -277,5 +328,24 @@ mod tests {
         let made: Vec<Vec<Box<usize>>> = (0..8).map(|t| std::thread::spawn(move || (0..5000).map(|k| Box::new(t * k)).collect())).map(|t| t.join().unwrap()).collect();
         assert!(made.iter().enumerate().all(|(t, v)| v.iter().enumerate().all(|(k, b)| **b == t * k)));
         std::thread::spawn(move || drop(made)).join().unwrap();
+
+        // Destructors of a thread's own data run when mimalloc may have let go
+        // of the thread already: they still free, and allocate.
+        struct Last(Vec<u32>, std::sync::mpsc::Sender<u32>);
+        impl Drop for Last {
+            fn drop(&mut self) {
+                let copy: Vec<u32> = self.0.iter().map(|x| x + 1).collect();
+                self.0 = Vec::new();
+                let _ = self.1.send(copy.iter().sum());
+            }
+        }
+        thread_local!(static LAST: std::cell::RefCell<Option<Last>> = const { std::cell::RefCell::new(None) });
+        let (send, sums) = std::sync::mpsc::channel();
+        for _ in 0..32 {
+            let send = send.clone();
+            std::thread::spawn(move || LAST.with(|l| *l.borrow_mut() = Some(Last(vec![1; 1000], send)))).join().unwrap();
+        }
+        drop(send);
+        assert_eq!(sums.iter().collect::<Vec<_>>(), [2000; 32]);
     }
 }

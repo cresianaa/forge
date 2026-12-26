@@ -16,7 +16,7 @@
 //! * `FORGE_TIMINGS_LOG=f`  append this crate's backend phases to `f` (`forge timings`)
 //! * `FORGE_NO_ALLOC_REDIRECT=1`   an executable calls the `__rust_alloc` shim, not `__rdl_alloc`
 //! * `FORGE_NO_ALLOC_FAST_PATH=1`  no direct `malloc`/`free`/`realloc` (64-bit Apple and Linux GNU/musl targets)
-//! * `FORGE_NO_MIMALLOC=1`  on Windows, leave rustc and the backend on the process heap (`win_alloc`)
+//! * `FORGE_NO_MIMALLOC=1`  on Windows (MinGW), leave rustc and the backend on the process heap (`win_alloc`)
 //! * `FORGE_NO_MONO_AHEAD=1`  leave finding an executable's functions to rustc's one thread (`mono_ahead`)
 //! * `FORGE_EXPORT_RUST_SYMBOLS=1`  Mach-O executables keep exporting mangled Rust names
 //! * `FORGE_KEEP_LOCAL_LABELS=1`    Mach-O executables keep std's `GCC_except_table` labels and the aliases of folded functions
@@ -75,7 +75,7 @@ mod simd;
 mod source_tests;
 mod timings;
 mod unit_report;
-#[cfg(all(windows, target_pointer_width = "64"))]
+#[cfg(all(windows, target_env = "gnu", target_pointer_width = "64"))]
 mod win_alloc;
 
 use std::any::Any;
@@ -978,7 +978,7 @@ fn hide_rust_symbols_of_executable(sess: &Session, crate_info: &mut CrateInfo) {
 /// Entry point for a hot-plugged codegen backend (`-Zcodegen-backend=...`).
 #[unsafe(no_mangle)]
 pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
-    #[cfg(all(windows, target_pointer_width = "64"))]
+    #[cfg(all(windows, target_env = "gnu", target_pointer_width = "64"))]
     win_alloc::install();
     let mut backend = ForgeCodegenBackend::new();
     if std::env::var_os("__FORGE_LLVM_CODEGEN").is_some_and(|v| v == "1") {
