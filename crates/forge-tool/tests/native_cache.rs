@@ -1168,6 +1168,26 @@ fn plain_asm_caching_and_swap_safety() {
     assert_eq!(f.compilations(), 2);
 }
 
+/// Assemblers take `.INCBIN` for `.incbin`.
+#[test]
+fn files_the_assembler_reads_are_never_missed() {
+    let f = Fixture::new("asm-directives");
+    f.write("upper.s", ".data\n.INCBIN \"blob.bin\"\n");
+    f.write("mixed.S", "#define SIZE 1\n.data\n.Include \"part.inc\"\n");
+    f.write("inline.c", "asm(\".data\\n.IncBin \\\"blob.bin\\\"\\n\");\n");
+    for source in ["upper.s", "mixed.S", "inline.c"] {
+        let build = |byte: &str| {
+            f.write("blob.bin", byte);
+            f.write("part.inc", &format!(".ascii \"{byte}\"\n"));
+            assert!(f.cc(&["-c", source, "-o", "a.o"], &[]).status.success());
+            fs::read(f.dir.join("src/a.o")).unwrap()
+        };
+        let first = build("A");
+        assert_eq!(build("A"), first);
+        assert_ne!(build("B"), first, "{source}");
+    }
+}
+
 /// Builds a minimal Clang binary header map (`.hmap` magic `0x686D6170`) mapping
 /// `key` to `target` (which must contain `/`).
 fn write_clang_hmap(out: &Path, key: &str, target: &Path) {

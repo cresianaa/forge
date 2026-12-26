@@ -480,11 +480,21 @@ fn unescape(path: &[u8]) -> Option<String> {
 /// path of the source.
 fn opaque_source(text: &[u8]) -> bool {
     [
-        &b"incbin"[..], b".include", b"#embed", b"__builtin_FILE", b"__builtin_source_location", b"pch_preprocess",
+        &b"#embed"[..], b"__builtin_FILE", b"__builtin_source_location", b"pch_preprocess",
         b"#pragma clang module", b"#pragma GCC pch",
     ]
     .iter()
     .any(|needle| memchr::memmem::find(text, needle).is_some())
+        || assembler_reads_a_file(text)
+}
+
+/// `.incbin` and `.include`, which an assembler takes in upper case too.
+fn assembler_reads_a_file(text: &[u8]) -> bool {
+    let is = |name: &[u8], start: Option<usize>| {
+        start.and_then(|at| text.get(at..at + name.len())).is_some_and(|word| word.eq_ignore_ascii_case(name))
+    };
+    memchr::memchr_iter(b'.', text).any(|dot| is(b".include", Some(dot)))
+        || memchr::memchr2_iter(b'b', b'B', text).any(|b| is(b"incbin", b.checked_sub(3)))
 }
 
 /// The clock of the compilation, which the preprocessed text holds only as
@@ -3803,6 +3813,16 @@ mod tests {
         assert_ne!(hash("one", "-O2", &file("one")).unwrap().shared, hash("two", "-O2", &file("two")).unwrap().shared);
         for text in ["asm(\".incbin \\\"x\\\"\");", "f(__builtin_FILE());", "#pragma GCC pch_preprocess \"x\""] {
             assert!(hash("one", "-O2", text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn assembler_directives_are_known_in_any_case() {
+        for text in [".incbin \"x\"", ".INCBIN \"x\"", "a: .IncBin \"x\"", "asm(\".Incbin \\\"x\\\"\");", ".include \"x\"", "\t.INCLUDE \"x\"", ".Include"] {
+            assert!(opaque_source(text.as_bytes()), "{text}");
+        }
+        for text in ["", ".", "b", "cbin", ".includ", "include", ".long 1\n.ascii \"bin\"\n", "int combine;"] {
+            assert!(!opaque_source(text.as_bytes()), "{text}");
         }
     }
 
