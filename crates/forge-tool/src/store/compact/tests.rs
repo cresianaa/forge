@@ -70,7 +70,7 @@ fn a_part_round_trips_and_any_other_manifest_is_unchanged() {
     assert_eq!(m.clone().into_blob_ids(), [part.of.clone(), part.of.clone()]);
     let mut only_the_part = m.clone();
     only_the_part.outputs.remove(0);
-    assert_eq!(only_the_part.clone().into_blob_ids(), [part.of.clone()]);
+    assert_eq!(only_the_part.clone().into_blob_ids(), std::slice::from_ref(&part.of));
 
     // Damaged: outside the file, of no output, of itself, or two of them.
     let line = format!("{}\t{}\tlibfoo.rmeta", part.of, part.offset);
@@ -223,6 +223,30 @@ mod windows {
         assert_eq!(f.files(&sidecar), (false, true));
         assert_eq!(f.restore(&f.store, &sidecar).unwrap(), sidecar_bytes);
         assert_eq!(f.files(&sidecar), (false, true));
+        f.assert_nothing_staged();
+    }
+
+    /// An executable: several threads compress it, into one file that reads as
+    /// any other.
+    #[test]
+    fn a_large_file_comes_back_as_it_was() {
+        let Some(f) = Fixture::new("compact-large") else { return };
+        let mut bytes = text(LARGE_BLOB, 3);
+        bytes.extend(incompressible_bytes(1 << 20, 4));
+        bytes.extend(text(LARGE_BLOB + 1, 5));
+        let o = f.ingest("app.exe", &bytes);
+        assert_eq!(f.files(&o), (false, true));
+        assert!(f.restore(&f.store, &o).unwrap() == bytes);
+        assert_eq!(compressed_blob_size(&f.store.compressed_blob_path(&o.sha), &o.sha).unwrap(), bytes.len() as u64);
+        assert!(f.store.verify(true).problems.is_empty());
+
+        // The same file, whatever number of threads made it.
+        let once = |name: &str| {
+            let path = f.dir.join(name);
+            compress_bytes(&bytes, fs::File::create(&path).unwrap()).unwrap();
+            fs::read(path).unwrap()
+        };
+        assert!(once("a.zst") == once("b.zst"));
         f.assert_nothing_staged();
     }
 

@@ -5925,18 +5925,24 @@ fn manifest_has_path_dep_outside(pkg_dir: &Path, doc: &toml_edit::Document<Strin
 
 /// Fast local check for common `[lib]`, `-p <pkg>`, and `--workspace` /
 /// virtual-workspace manifests to avoid spawning `cargo metadata --no-deps --offline`.
-/// Returns `None` whenever the manifest uses features, excludes, implicit
-/// path-dependency members, or globs that Cargo itself should resolve.
+/// Returns `None` whenever the manifest uses features, implicit
+/// path-dependency members, globs or excluded members that Cargo itself
+/// should resolve.
 fn fast_workspace_rlib_selection(dir: &Path, workspace: bool, packages: &[&str]) -> Option<bool> {
     if packages.iter().any(|p| p.contains(['*', '?', '[', '@', ':', '/', '#'])) {
         return None;
     }
     let doc = read_manifest(dir)?;
     let ws = doc.get("workspace").and_then(|w| w.as_table());
-    if let Some(exclude) = ws.and_then(|w| w.get("exclude"))
-        && !exclude.as_array()?.is_empty()
-    {
-        return None;
+    let mut excluded: Vec<PathBuf> = Vec::new();
+    if let Some(exclude) = ws.and_then(|w| w.get("exclude")) {
+        for item in exclude.as_array()? {
+            let path = Path::new(item.as_str()?);
+            if path.components().any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+                return None;
+            }
+            excluded.push(dir.join(path));
+        }
     }
     let wanted: HashSet<&str> = packages.iter().copied().collect();
     if wanted.is_empty() {
@@ -6006,6 +6012,10 @@ fn fast_workspace_rlib_selection(dir: &Path, workspace: bool, packages: &[&str])
         } else {
             complete = false;
         }
+    }
+    // Cargo decides between `members` and `exclude`.
+    if member_dirs.iter().any(|member| excluded.iter().any(|dir| member.starts_with(dir))) {
+        return None;
     }
     let mut matched: HashSet<String> = HashSet::new();
     let mut publishes = false;
@@ -13435,6 +13445,12 @@ mod tests {
         assert_eq!(fast_workspace_rlib_selection(&dir, true, &[]), Some(true));
         fs::write(&manifest, format!("{members}exclude = ['crates']\n")).unwrap();
         assert_eq!(fast_workspace_rlib_selection(&dir, true, &[]), None);
+        // Only what leaves a member out is a question for Cargo.
+        for (exclude, answer) in [("vendor", Some(true)), ("./vendor/x", Some(true)), ("cr", Some(true)), ("./crates", None), ("../crates", None)] {
+            fs::write(&manifest, format!("{members}exclude = ['{exclude}']\n")).unwrap();
+            assert_eq!(fast_workspace_rlib_selection(&dir, true, &[]), answer, "{exclude}");
+        }
+        fs::write(&manifest, format!("{members}exclude = ['crates']\n")).unwrap();
         let tc = Toolchain {
             cargo: env!("CARGO").into(),
             rustc: option_env!("RUSTC").unwrap_or("rustc").into(),

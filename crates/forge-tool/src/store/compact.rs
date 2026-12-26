@@ -16,6 +16,11 @@ use super::*;
 #[cfg(windows)]
 const INGEST_ZSTD_LEVEL: i32 = 1;
 
+/// From this size on, a file is compressed by several threads: an executable,
+/// which the build then waits for.
+#[cfg(windows)]
+const LARGE_BLOB: usize = 8 << 20;
+
 /// An output with no file of its own in the store: another output of the
 /// same unit holds its bytes. Its digest and length are those of the output
 /// itself.
@@ -261,6 +266,10 @@ fn compress_bytes(data: &[u8], to: fs::File) -> io::Result<(fs::File, u64)> {
     let mut encoder = zstd::stream::write::Encoder::new(io::BufWriter::with_capacity(1 << 20, to), INGEST_ZSTD_LEVEL)?;
     // [`compressed_blob_size`] reads the length from the frame's header.
     encoder.set_pledged_src_size(Some(data.len() as u64))?;
+    if data.len() >= LARGE_BLOB {
+        // (The frame does not depend on how many threads there were.)
+        encoder.multithread(std::thread::available_parallelism().map_or(1, |n| n.get().min(8) as u32))?;
+    }
     encoder.write_all(data)?;
     let to = encoder.finish()?.into_inner().map_err(io::IntoInnerError::into_error)?;
     let len = to.metadata()?.len();
