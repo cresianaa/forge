@@ -717,8 +717,9 @@ every object in it (Ryzen 5 5600). What is different there:
 * A response file (`@args`) is read, and is an input like any other. One that
   versions of the compilers read in different ways goes to the compiler
   unread, as do arguments with `*` or `?`, which a MinGW program expands.
-* The compiler's identity covers `gcc.exe`, `cc1.exe`, `cc1plus.exe`, `as.exe`
-  and every DLL they load that is not part of Windows.
+* The compiler's identity covers `gcc.exe`, `cc1.exe`, `cc1plus.exe`, `as.exe`,
+  every DLL they load that is not part of Windows and, as on Unix, the `specs`
+  or configuration files the driver reads.
 * gcc writes one directory in several spellings (`C:\a\b`, `C:/a/b`), so an
   object is searched for all of them before it is shared between worktrees. A
   worktree or target directory with a blank or a letter outside ASCII in its
