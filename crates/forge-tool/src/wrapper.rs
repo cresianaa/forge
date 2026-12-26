@@ -5490,6 +5490,7 @@ fn level2_key(k1: &str, inputs: &[(String, String)], env: &[(String, Option<Stri
 
 struct HashedInput {
     sha: String,
+    /// Which file was open when its bytes were read ([`read_input`]).
     stamp: Option<String>,
     read_started: SystemTime,
     cargo_lint: Option<bool>,
@@ -5502,6 +5503,21 @@ fn needs_static_native_link_check(inv: &Invocation<'_>, paths: &Paths) -> bool {
         let p = cwd.join(path);
         !p.starts_with(&paths.target_dir) && is_system_lib_dir(&p)
     })
+}
+
+/// Reads a source file, with the stamp the open file had before that. Unlike
+/// [`read_with_stamp`], this does not look whether `path` still is that file:
+/// a hit has no use for the answer, and a unit that is stored asks again when
+/// it matters ([`Unit::put`]). A file that had settled before it was read, and
+/// is at `path` then with the same stamp, was not written since, so the bytes
+/// are its bytes.
+fn read_input(path: &Path) -> io::Result<(Vec<u8>, Option<String>)> {
+    let mut file = fs::File::open(path)?;
+    let identity = store::FileIdentity::from_file(&file);
+    let mut data = Vec::with_capacity(identity.map_or(0, |id| id.len as usize));
+    file.read_to_end(&mut data)?;
+    let stamp = identity.filter(|id| id.len == data.len() as u64).map(|id| id.stamp_string());
+    Ok((data, stamp))
 }
 
 /// Did rustc, for the unit recorded in `m`, read exactly what is on disk
@@ -5540,7 +5556,7 @@ fn inputs_match(
         let (stored, expected) = &m.inputs[idx];
         let now = paths.resolve_input(stored).and_then(|p| {
             let read_started = SystemTime::now();
-            let (data, stamp) = read_with_stamp(&p).ok()?;
+            let (data, stamp) = read_input(&p).ok()?;
             let sha = hash::hex_of(&data);
             let cargo_lint = clippy.then(|| names_cargo_lint(&data));
             let static_native_link = check_static_link.then(|| source_links_static_native(&data));
@@ -17421,6 +17437,42 @@ mod tests {
         assert!(fresh.restore(&fresh.k1, &manifest, &m).unwrap());
         assert_eq!(fs::read(&lib).unwrap(), b"libfoo-abc.rlib");
         assert!(meta.exists());
+    }
+
+    /// What [`Unit::put`] asks before it reuses a digest of [`inputs_match`]:
+    /// any change to the path since the file was opened is noticed.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn the_stamp_of_a_read_input_ends_with_any_change() {
+        let dir = store::test_dir("read-input");
+        let src = dir.join("lib.rs");
+        let changes: [(&str, &dyn Fn()); 4] = [
+            ("rewritten", &|| fs::write(&src, b"fn b() {}").unwrap()),
+            ("longer", &|| fs::write(&src, b"fn a() {} ").unwrap()),
+            ("replaced", &|| {
+                fs::write(dir.join("other.rs"), b"fn b() {}").unwrap();
+                fs::rename(dir.join("other.rs"), &src).unwrap();
+            }),
+            ("moved away and back", &|| {
+                fs::rename(&src, dir.join("away.rs")).unwrap();
+                fs::rename(dir.join("away.rs"), &src).unwrap();
+            }),
+        ];
+        for (what, change) in changes {
+            fs::write(&src, b"fn a() {}").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let modified = fs::metadata(&src).unwrap().modified().unwrap();
+            let read_started = SystemTime::now();
+            let (data, stamp) = read_input(&src).unwrap();
+            assert_eq!(data, b"fn a() {}");
+            assert!(stamp.is_some() && stamp == read_with_stamp(&src).unwrap().1, "{what}");
+            assert_eq!(settled_extern_stamp(&src, read_started), stamp, "{what}");
+            change();
+            fs::File::options().write(true).open(&src).unwrap().set_modified(modified).unwrap();
+            assert_ne!(settled_extern_stamp(&src, read_started), stamp, "{what}");
+        }
+        assert!(read_input(&dir.join("missing.rs")).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
