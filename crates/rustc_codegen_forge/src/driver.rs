@@ -1333,6 +1333,7 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
             }
             let n = parts.len();
             let mut m = crate::backend::ir::try_merge_modules(parts)?;
+            let t2 = t0.elapsed();
             if !crate::env_flag("FORGE_NO_CONST_MERGE") {
                 if module.opts.opt_level != crate::backend::OptLevel::O0 {
                     crate::backend::ir::merge_identical_consts_with_statics(&mut m);
@@ -1340,6 +1341,7 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                     crate::backend::ir::merge_identical_consts(&mut m);
                 }
             }
+            let t3 = t0.elapsed();
             let mut internalized = 0;
             let mut dropped_linked = Vec::new();
             // (Read once: the lookup was 2% of this step for carnet's bench.)
@@ -1404,7 +1406,7 @@ fn whole_program(module: &mut ForgeModule, name: &str, cache: &mut Option<(PathB
                     let _ = write!(kind, ", {opaque_crates} opaque {noun} pinning {pins} boundary symbols");
                 }
                 forge_ir::time::print(format_args!(
-                    "{name}: whole program of {n} crates ({} fns, {internalized} made local, {frozen} statics read-only{kind}): read {t1:?}, linked {:?}",
+                    "{name}: whole program of {n} crates ({} fns, {internalized} made local, {frozen} statics read-only{kind}): read {t1:?}, merged {t2:?}, constants {t3:?}, linked {:?}",
                     module.module.defined_funcs().count(),
                     t0.elapsed()
                 ));
@@ -3082,6 +3084,7 @@ fn object_stream_writer_streams_primary_and_whole_program_cache() {
     assert_eq!(std::fs::read(&primary).unwrap(), expected);
 
     // Restoring from the streamed whole-program cache entry must pass BLAKE3 + complete_object checks.
+    finish_cache_writes();
     let restored = dir.join("restored.o");
     assert_eq!(crate::lto::cache_get(&cache_obj, &restored), Some(expected.len() as u64));
     assert_eq!(std::fs::read(&restored).unwrap(), expected);
@@ -3094,7 +3097,29 @@ fn object_stream_writer_streams_primary_and_whole_program_cache() {
     aborted.write_all(b"partial").unwrap();
     assert!(aborted.abort().is_none());
     assert!(!bad_primary.exists());
-    assert!(!abort_cache.exists());
+    assert_eq!(std::fs::read_dir(dir.join("store")).unwrap().count(), 2, "only what the first object left");
+
+    // An object of many chunks, and a cache that cannot be written: the
+    // object itself is all there.
+    let large: Vec<u8> = (0..3 * CacheWriter::CHUNK as u32 + 7).map(|k| (k * 31 % 251) as u8).collect();
+    let large_cache = dir.join("store").join("large.o");
+    let no_dir = dir.join("out.o").join("cached.o");
+    for (cache, kept) in [(&large_cache, true), (&no_dir, false)] {
+        let object = dir.join("large.o");
+        let mut writer = ObjectStreamWriter::new(&object, Some((cache, &cache_hint)));
+        for chunk in large.chunks(300_000) {
+            writer.write_all(chunk).unwrap();
+        }
+        assert_eq!(writer.finish(None).unwrap(), large.len());
+        assert_eq!(std::fs::read(&object).unwrap(), large);
+        finish_cache_writes();
+        assert_eq!(cache.exists(), kept);
+    }
+    let kept = std::fs::read(&large_cache).unwrap();
+    let packed = kept.strip_prefix(crate::lto::ZSTD_OBJECT_MAGIC.as_slice()).unwrap();
+    let (packed, digest) = packed.split_at(packed.len() - 32);
+    assert_eq!(zstd::decode_all(packed).unwrap(), large);
+    assert_eq!(blake3::hash(&large).as_bytes(), digest);
 
     // Failing to create primary reports the underlying io::Error.
     let missing = dir.join("no-such-dir").join("out.o");
@@ -3299,20 +3324,91 @@ fn compile_module_hooked_to<W: std::io::Write>(
 }
 
 /// Streams a compiled object directly into `rustc`'s temporary `.o` file and,
-/// when whole-program caching is active, simultaneously tees the exact bytes
-/// into a temporary cache file + BLAKE3 hasher without holding a `Vec<u8>`
-/// copy of the object in memory. Callers wrap this in an outer `BufWriter` so
-/// primary writes, cache writes, and `blake3::Hasher::update` all operate on
-/// large buffered chunks.
+/// when whole-program caching is active, hands the same bytes to a
+/// [`CacheWriter`], without holding a `Vec<u8>` copy of the object in memory.
+/// Callers wrap this in an outer `BufWriter` so that it gets large chunks.
 struct ObjectStreamWriter<'a> {
     primary_path: &'a std::path::Path,
     primary: Option<std::fs::File>,
     primary_created: bool,
     primary_err: Option<std::io::Error>,
     bytes_written: usize,
-    cache_target: Option<(&'a std::path::Path, &'a std::path::Path)>,
-    cache_stream: Option<WholeProgramCacheStream>,
-    cache_failed: bool,
+    cache: Option<CacheWriter>,
+}
+
+/// Compresses and hashes an object into the whole-program cache on a thread of
+/// its own: the linker only waits for the object itself. Whatever goes wrong
+/// here, the cache has no entry, and that is all.
+struct CacheWriter {
+    to: std::sync::mpsc::SyncSender<CacheWrite>,
+    pending: Vec<u8>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+enum CacheWrite {
+    Bytes(Vec<u8>),
+    /// That was all of a good object. With the symbols dropped at the link
+    /// of a dylib, which are kept next to it.
+    Commit(Option<Vec<u8>>),
+}
+
+/// The [`CacheWriter`]s at work: [`finish_cache_writes`] waits for them.
+static CACHE_WRITES: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
+
+/// Waits for the objects on their way into the cache. Before the process
+/// ends: a thread does not outlive it.
+pub(crate) fn finish_cache_writes() {
+    let writes = std::mem::take(&mut *CACHE_WRITES.lock().unwrap());
+    for thread in writes {
+        let _ = thread.join();
+    }
+}
+
+impl CacheWriter {
+    const CHUNK: usize = 1 << 20;
+    /// Chunks on their way: what the object gets ahead of its compression.
+    const QUEUE: usize = 64;
+
+    fn new(object: &Path, hint: &Path) -> Option<Self> {
+        let (object, hint) = (object.to_owned(), hint.to_owned());
+        let (to, from) = std::sync::mpsc::sync_channel(Self::QUEUE);
+        let write = move || {
+            let Some(mut stream) = WholeProgramCacheStream::create(&object) else { return };
+            for message in from {
+                match message {
+                    CacheWrite::Bytes(bytes) if stream.write(&bytes) => {}
+                    CacheWrite::Bytes(_) => return,
+                    CacheWrite::Commit(drop_payload) => return stream.commit(&object, &hint, drop_payload.as_deref()),
+                }
+            }
+        };
+        let thread = std::thread::Builder::new().name("forge object cache".into()).spawn(write).ok()?;
+        Some(Self { to, pending: Vec::with_capacity(Self::CHUNK), thread })
+    }
+
+    /// False once the thread has given up.
+    fn write(&mut self, bytes: &[u8]) -> bool {
+        self.pending.extend_from_slice(bytes);
+        self.pending.len() < Self::CHUNK || self.send(Vec::with_capacity(Self::CHUNK))
+    }
+
+    fn send(&mut self, next: Vec<u8>) -> bool {
+        self.to.send(CacheWrite::Bytes(std::mem::replace(&mut self.pending, next))).is_ok()
+    }
+
+    /// Lets the thread finish by itself (see [`finish_cache_writes`]).
+    fn commit(mut self, drop_payload: Option<&[u8]>) {
+        if self.send(Vec::new()) {
+            let _ = self.to.send(CacheWrite::Commit(drop_payload.map(<[u8]>::to_vec)));
+        }
+        CACHE_WRITES.lock().unwrap().push(self.thread);
+    }
+
+    /// Leaves nothing in the cache.
+    fn abort(self) {
+        drop(self.to);
+        let _ = self.thread.join();
+    }
 }
 
 struct WholeProgramCacheStream {
@@ -3320,6 +3416,49 @@ struct WholeProgramCacheStream {
     writer: Option<zstd::stream::write::Encoder<'static, std::io::BufWriter<std::fs::File>>>,
     hasher: blake3::Hasher,
     committed: bool,
+}
+
+impl WholeProgramCacheStream {
+    fn create(object: &Path) -> Option<Self> {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        std::fs::create_dir_all(object.parent()?).ok()?;
+        let tmp = object.with_extension(format!("stmp{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let file = std::fs::File::create_new(&tmp).ok()?;
+        // (Removes the file again if the rest fails.)
+        let mut stream = Self { tmp, writer: None, hasher: blake3::Hasher::new(), committed: false };
+        let mut buf = std::io::BufWriter::with_capacity(256 * 1024, file);
+        buf.write_all(crate::lto::ZSTD_OBJECT_MAGIC).ok()?;
+        stream.writer = Some(zstd::stream::write::Encoder::new(buf, crate::lto::ZSTD_OBJECT_LEVEL).ok()?);
+        Some(stream)
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> bool {
+        use std::io::Write as _;
+        self.hasher.update(bytes);
+        self.writer.as_mut().is_some_and(|w| w.write_all(bytes).is_ok())
+    }
+
+    fn commit(mut self, object: &Path, hint: &Path, drop_payload: Option<&[u8]>) {
+        use std::io::Write as _;
+        if let Some(payload) = drop_payload
+            && !crate::lto::cache_put_linked_drop(&crate::lto::cache_linked_drop_path(object), payload)
+        {
+            return;
+        }
+        if let Some(encoder) = self.writer.take()
+            && let Ok(mut out) = encoder.finish()
+            && out.write_all(self.hasher.finalize().as_bytes()).is_ok()
+            && out.flush().is_ok()
+        {
+            drop(out);
+            if std::fs::rename(&self.tmp, object).is_ok() {
+                self.committed = true;
+                crate::lto::cache_note(object, hint);
+            }
+        }
+    }
 }
 
 impl Drop for WholeProgramCacheStream {
@@ -3332,19 +3471,15 @@ impl Drop for WholeProgramCacheStream {
 }
 
 impl<'a> ObjectStreamWriter<'a> {
-    fn new(
-        primary_path: &'a std::path::Path,
-        cache_target: Option<(&'a std::path::Path, &'a std::path::Path)>,
-    ) -> Self {
+    /// `cache_target`: the object in the cache, and its hint.
+    fn new(primary_path: &'a std::path::Path, cache_target: Option<(&std::path::Path, &std::path::Path)>) -> Self {
         Self {
             primary_path,
             primary: None,
             primary_created: false,
             primary_err: None,
             bytes_written: 0,
-            cache_target,
-            cache_stream: None,
-            cache_failed: false,
+            cache: cache_target.and_then(|(object, hint)| CacheWriter::new(object, hint)),
         }
     }
 
@@ -3361,41 +3496,6 @@ impl<'a> ObjectStreamWriter<'a> {
                 }
             }
         }
-        if self.cache_stream.is_none() && !self.cache_failed
-            && let Some((object, _)) = self.cache_target
-        {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let tmp = object.with_extension(format!(
-                "stmp{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            let opened = object
-                .parent()
-                .map(std::fs::create_dir_all)
-                .transpose()
-                .ok()
-                .flatten()
-                .and_then(|()| std::fs::File::create_new(&tmp).ok())
-                .and_then(|file| {
-                    use std::io::Write as _;
-                    let mut buf = std::io::BufWriter::with_capacity(256 * 1024, file);
-                    buf.write_all(crate::lto::ZSTD_OBJECT_MAGIC).ok()?;
-                    zstd::stream::write::Encoder::new(buf, crate::lto::ZSTD_OBJECT_LEVEL).ok()
-                });
-            if let Some(encoder) = opened {
-                self.cache_stream = Some(WholeProgramCacheStream {
-                    tmp,
-                    writer: Some(encoder),
-                    hasher: blake3::Hasher::new(),
-                    committed: false,
-                });
-            } else {
-                let _ = std::fs::remove_file(&tmp);
-                self.cache_failed = true;
-            }
-        }
         true
     }
 
@@ -3404,7 +3504,9 @@ impl<'a> ObjectStreamWriter<'a> {
         if self.primary_created {
             let _ = std::fs::remove_file(self.primary_path);
         }
-        self.cache_stream.take();
+        if let Some(cache) = self.cache.take() {
+            cache.abort();
+        }
         self.primary_err.take()
     }
 
@@ -3418,36 +3520,14 @@ impl<'a> ObjectStreamWriter<'a> {
             let e = self.abort().expect("ensure_open records primary_err on failure");
             return Err(e);
         }
-        if let Some(mut primary) = self.primary.take()
+        if let Some(primary) = &mut self.primary
             && let Err(e) = primary.flush()
         {
-            drop(primary);
-            let _ = std::fs::remove_file(self.primary_path);
-            self.cache_stream.take();
+            self.abort();
             return Err(e);
         }
-        if !self.cache_failed
-            && let (Some((object, hint)), Some(mut stream)) = (self.cache_target, self.cache_stream.take())
-        {
-            let drop_ok = match drop_payload {
-                Some(payload) => {
-                    let cache_drop = crate::lto::cache_linked_drop_path(object);
-                    crate::lto::cache_put_linked_drop(&cache_drop, payload)
-                }
-                None => true,
-            };
-            if drop_ok
-                && let Some(encoder) = stream.writer.take()
-                && let Ok(mut out) = encoder.finish()
-                && out.write_all(stream.hasher.finalize().as_bytes()).is_ok()
-                && out.flush().is_ok()
-            {
-                drop(out);
-                if std::fs::rename(&stream.tmp, object).is_ok() {
-                    stream.committed = true;
-                    crate::lto::cache_note(object, hint);
-                }
-            }
+        if let Some(cache) = self.cache.take() {
+            cache.commit(drop_payload);
         }
         Ok(self.bytes_written)
     }
@@ -3468,14 +3548,10 @@ impl std::io::Write for ObjectStreamWriter<'_> {
             return Err(std::io::Error::other("primary object write failed"));
         }
         self.bytes_written += buf.len();
-        if !self.cache_failed
-            && let Some(stream) = &mut self.cache_stream
+        if let Some(cache) = &mut self.cache
+            && !cache.write(buf)
         {
-            stream.hasher.update(buf);
-            if stream.writer.as_mut().is_none_or(|w| w.write_all(buf).is_err()) {
-                self.cache_failed = true;
-                self.cache_stream = None;
-            }
+            self.cache = None;
         }
         Ok(())
     }

@@ -2633,6 +2633,7 @@ mod naked_tests {
 #[path = "asm_gnu.rs"]
 pub(crate) mod gnu;
 
+pub(crate) use x86::inline::{assemble_ahead, note_templates};
 #[path = "asm_x86.rs"]
 mod x86;
 pub(crate) use x86::{

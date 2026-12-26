@@ -426,8 +426,9 @@ pub(crate) fn freeze_unwritten_statics<S: std::hash::BuildHasher>(
         return 0;
     }
     // Every use of each address must only read through it.
-    let mut bad = Vec::new();
-    for f in m.bodies.iter().enumerate().filter(|(i, _)| live_f[*i]).filter_map(|(_, b)| b.as_ref()) {
+    let bad = ir::threads::map(m.bodies.len(), |i| {
+        let mut bad = Vec::new();
+        let Some(f) = m.bodies[i].as_ref().filter(|_| live_f[i]) else { return bad };
         let target = |v: ir::Value| match *f.inst(f.value_inst(v)?) {
             InstData::SymbolAddr { sym: Symbol::Data(d), .. } if frozen[d.index()] => Some(d),
             _ => None,
@@ -452,8 +453,9 @@ pub(crate) fn freeze_unwritten_statics<S: std::hash::BuildHasher>(
                 }
             });
         }
-    }
-    for d in bad {
+        bad
+    });
+    for d in bad.into_iter().flatten() {
         frozen[d.index()] = false;
     }
     let mut count = 0;
@@ -504,6 +506,20 @@ fn live(m: &ir::Module) -> (Vec<bool>, Vec<bool>) {
     let decls = &m.decls;
     let mut live_f = vec![false; decls.funcs.len()];
     let mut live_d = vec![false; decls.datas.len()];
+    // What each body names, looked up on all threads: only the walk itself
+    // has an order.
+    let named = ir::threads::map(m.bodies.len(), |i| {
+        let mut named: Vec<Symbol> = Vec::new();
+        if let Some(f) = &m.bodies[i] {
+            named.extend(f.layout_insts().filter_map(|(_, inst)| match *f.inst(inst) {
+                InstData::Call { callee, .. } => Some(Symbol::Func(callee)),
+                InstData::SymbolAddr { sym, .. } => Some(sym),
+                InstData::TlsAddr { data } => Some(Symbol::Data(data)),
+                _ => None,
+            }));
+        }
+        named
+    });
     let mut work = Vec::new();
     let personality = decls.personality.or_else(|| decls.func_by_name("rust_eh_personality"));
     for (i, d) in decls.funcs.iter().enumerate() {
@@ -522,15 +538,7 @@ fn live(m: &ir::Module) -> (Vec<bool>, Vec<bool>) {
                 if std::mem::replace(&mut live_f[g.index()], true) {
                     continue;
                 }
-                let Some(f) = m.bodies.get(g.index()).and_then(Option::as_ref) else { continue };
-                for (_, inst) in f.layout_insts() {
-                    match *f.inst(inst) {
-                        InstData::Call { callee, .. } => work.push(Symbol::Func(callee)),
-                        InstData::SymbolAddr { sym, .. } => work.push(sym),
-                        InstData::TlsAddr { data } => work.push(Symbol::Data(data)),
-                        _ => {}
-                    }
-                }
+                work.extend(named.get(g.index()).into_iter().flatten());
             }
             Symbol::Data(d) => {
                 if !std::mem::replace(&mut live_d[d.index()], true) {
@@ -2485,7 +2493,8 @@ struct Fetched {
 
 enum Inputs {
     ObjectHint,
-    Pruned(pruned::Snapshot),
+    /// What the last link of the program kept of them, for these roots.
+    Pruned([u8; 32], Vec<Loaded>),
     Fresh(Result<Deps, String>),
 }
 
@@ -2518,8 +2527,11 @@ impl Request {
                 }
                 if selection.as_deref() == Some(&key)
                     && let Some(snapshot) = pruned::Location::for_deps(&key).and_then(|loc| loc.read(paths.len()))
+                    // (Most edits leave the roots as they were. If this one
+                    // did not, that is known once it is lowered.)
+                    && let Some(modules) = snapshot.parse(&paths)
                 {
-                    return Fetched { deps_key: Some(key), inputs: Inputs::Pruned(snapshot) };
+                    return Fetched { deps_key: Some(key), inputs: Inputs::Pruned(snapshot.roots, modules) };
                 }
             }
         }
@@ -2543,6 +2555,11 @@ impl Fetch {
 /// The executable across source edits, and its current source generation.
 static PROGRAM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static HINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The program [`prefetch`] was asked for.
+pub(crate) fn program() -> Option<&'static str> {
+    PROGRAM.get().map(String::as_str)
+}
 
 pub(crate) fn hint() -> &'static str {
     HINT.get().map_or("none", |h| h.as_str())
@@ -2578,12 +2595,12 @@ pub(crate) fn take_or_read(paths: &[PathBuf], own: &mut dyn Iterator<Item = &str
     let own: Vec<_> = own.collect();
     let (key, deps) = match prepared {
         Some(Fetched { deps_key, inputs: Inputs::Fresh(result) }) => (deps_key, result?),
-        Some(Fetched { deps_key, inputs: Inputs::Pruned(snapshot) }) => {
-            if snapshot.roots == pruned::root_key(&own) && let Some(loaded) = snapshot.parse(paths) {
+        Some(Fetched { deps_key, inputs: Inputs::Pruned(roots, loaded) }) => {
+            if roots == pruned::root_key(&own) {
                 if forge_ir::time::enabled() { forge_ir::time::print(format_args!("reused pruned dependency modules")); }
                 return Ok((loaded, deps_key));
             }
-            drop(snapshot);
+            drop(loaded);
             fetch(paths, cache_root().is_some(), EAGER_MAX)?
         }
         _ => fetch(paths, cache_root().is_some(), 0)?,

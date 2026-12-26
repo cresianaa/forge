@@ -39,17 +39,59 @@ struct Assembled {
     relocs: Vec<(u32, char, String, i64)>,
 }
 
+type Answer = Result<Arc<Assembled>, &'static str>;
+/// The Rust and LLVM names of the target, and the text.
+type Template = (String, String, String);
+
+/// The templates assembled so far, or being assembled.
+static CACHE: Mutex<std::collections::BTreeMap<Template, Arc<OnceLock<Answer>>>> = Mutex::new(std::collections::BTreeMap::new());
+
 /// The machine code of `text` alone, or why it cannot go in place.
-fn assemble(target: AssemblerTarget<'_>, text: &str) -> Result<Arc<Assembled>, &'static str> {
-    type Cache = Mutex<rustc_hash::FxHashMap<(String, String, String), Result<Arc<Assembled>, &'static str>>>;
-    static CACHE: OnceLock<Cache> = OnceLock::new();
+fn assemble(target: AssemblerTarget<'_>, text: &str) -> Answer {
     let key = (target.rust.to_owned(), target.llvm.to_owned(), text.to_owned());
-    if let Some(r) = CACHE.get_or_init(Default::default).lock().unwrap().get(&key) {
-        return r.clone();
+    let answer = CACHE.lock().unwrap().entry(key).or_default().clone();
+    answer.get_or_init(|| run_assembler(target, text).and_then(|o| extract(&o)).map(Arc::new)).clone()
+}
+
+/// No more than this is noted for the next build.
+const MAX_NOTE: usize = 64 << 10;
+
+fn note_path(root: &std::path::Path, program: &str) -> std::path::PathBuf {
+    root.join("hints").join(format!("asm-{program}"))
+}
+
+fn note_text(templates: &[Template]) -> Option<String> {
+    let text: String = templates.iter().flat_map(|(rust, llvm, text)| [rust, "\0", llvm, "\0", text, "\0"]).collect();
+    (text.len() <= MAX_NOTE && text.matches('\0').count() == 3 * templates.len()).then_some(text)
+}
+
+/// Assembles the templates of the last build of `program` on another thread,
+/// while rustc collects the functions of this one. Starting an assembler takes
+/// tens of milliseconds on Windows, which the lowering would wait for. Only what
+/// a template of this build asks for word by word is used.
+pub(crate) fn assemble_ahead(program: &str) {
+    let note = crate::lto::cache_root().and_then(|root| std::fs::read_to_string(note_path(&root, program)).ok());
+    let Some(note) = note.filter(|note| !note.is_empty() && note.len() <= MAX_NOTE) else { return };
+    // (Without a thread to spare each is assembled when it is asked for.)
+    let _ = forge_ir::threads::try_spawn(move || {
+        let fields: Vec<&str> = note.split_terminator('\0').collect();
+        for &[rust, llvm, text] in fields.as_chunks::<3>().0 {
+            let _ = assemble(AssemblerTarget { rust, llvm }, text);
+        }
+    });
+}
+
+/// Leaves the templates of this build of `program` for [`assemble_ahead`].
+pub(crate) fn note_templates(program: &str) {
+    let Some(root) = crate::lto::cache_root() else { return };
+    let templates: Vec<Template> = CACHE.lock().unwrap().keys().cloned().collect();
+    let note = note_path(&root, program);
+    let old = std::fs::read_to_string(&note).unwrap_or_default();
+    let Some(text) = note_text(&templates).filter(|text| *text != old) else { return };
+    let tmp = note.with_extension(format!("tmp{}", std::process::id()));
+    if note.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok()) && std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, &note);
     }
-    let r = run_assembler(target, text).and_then(|o| extract(&o)).map(Arc::new);
-    CACHE.get_or_init(Default::default).lock().unwrap().insert(key, r.clone());
-    r
 }
 
 pub(crate) struct TempDir(std::path::PathBuf);

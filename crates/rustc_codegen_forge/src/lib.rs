@@ -414,6 +414,7 @@ impl CodegenBackend for ForgeCodegenBackend {
                     hint.field(format!("{:?}", f.src_hash).as_bytes());
                 }
                 let program = format!("{:x}", tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64());
+                asm::assemble_ahead(&program);
                 lto::prefetch(paths, hint.hex(), program);
             }
         driver::lower_ahead(tcx);
@@ -454,6 +455,13 @@ impl CodegenBackend for ForgeCodegenBackend {
             Ok(more) => modules.modules.extend(more),
             Err(e) => sess.dcx().fatal(e),
         }
+        if let Some(program) = lto::program() {
+            asm::note_templates(program);
+        }
+        // (Otherwise `link` waits for them.)
+        if !outputs.outputs.contains_key(&rustc_session::config::OutputType::Exe) {
+            driver::finish_cache_writes();
+        }
         timings::backend_done();
         (modules, products)
     }
@@ -469,6 +477,14 @@ impl CodegenBackend for ForgeCodegenBackend {
         if let Some(llvm) = &self.llvm {
             return llvm.link(sess, compiled_modules, crate_info, metadata, outputs);
         }
+        // (Also when the linker fails: the object is good for the next try.)
+        struct Finish;
+        impl Drop for Finish {
+            fn drop(&mut self) {
+                driver::finish_cache_writes();
+            }
+        }
+        let _finish = Finish;
         let link_started = timings::enabled().then(|| (crate_info.local_crate_name.to_string(), timings::now_us()));
         #[cfg(feature = "backend")]
         let apple_ld = apple_ld_executable(sess, &crate_info);

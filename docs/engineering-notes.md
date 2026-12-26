@@ -2575,6 +2575,45 @@ the size of the code itself (realworld's `__text`: 948 016 vs 780 528),
 Forge inlining more than LLVM (syn's own functions were 554 KB vs 408 KB),
 not what the whole-program step can see.
 
+#### One edited line, on Windows (2026-12-27)
+
+A GPUI program of 538 crates and 82 948 functions, `lto = "thin"` and
+one codegen unit, on a Ryzen 5 5600 with NTFS: `forge build --release` after
+one line of `main.rs` changed. The function cache answers for nearly every
+function, so what is left is the front end, and the parts of the step that
+look at the whole program. Median of seven builds, each time the same
+executable but for its time stamp and the random names rustc gives import
+libraries: 12.6 to 11.2 s, with the allocator, the parallel module passes and
+`mono_ahead` in both. What it was made of:
+
+- the modules the last link kept (`pruned`) are parsed on the thread that
+  reads them, while rustc still works on the executable's own code: waiting
+  for them took 0.8 s, and takes 6 ms;
+- the object goes to the linker as it is written; compressing and hashing
+  the copy for the cache is left to a thread (`CacheWriter`), which the end of
+  the link waits for;
+- `asm!` templates the plugin cannot encode itself go through an assembler,
+  tens of milliseconds for each process. The ones of the last build
+  (`hints/asm-<program>`) are assembled while rustc collects the functions;
+- merging the modules hashes all names on every thread, and so do the keys of
+  the folding in the object writer;
+- `nounwind` settles in waves over all threads, and a pass that has already
+  proved it hands it on.
+
+`mono_ahead` stops where the types of one function keep growing on the way to
+it: such a program has no last instance, and all threads would make ever more
+of them until the memory is full. How often a function is on the way says
+nothing: nested iterators have dozens of one, each of a smaller type.
+
+`win_alloc` leaves the thread that started mimalloc alone when it ends.
+mimalloc knows a thread by the address of its block of system data; Windows
+gives that to a later thread, which mimalloc then takes for the first one.
+Were the first one's data torn down, that thread would crash (the test does).
+
+What did not make it faster: a box for each function body, so that moving
+bodies between tables is cheap; asking for `layout_of` and `fn_abi` ahead of
+the lowering; 16 codegen units for the executable's own crate.
+
 ## Reproduce
 
 ```sh
