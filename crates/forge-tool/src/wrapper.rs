@@ -5520,6 +5520,43 @@ fn read_input(path: &Path) -> io::Result<(Vec<u8>, Option<String>)> {
     Ok((data, stamp))
 }
 
+/// CopyFileW can copy *both* timestamps from an older source. Remember the
+/// crate root even on a cold miss, before rustc runs. For other known inputs
+/// the lookup already recorded the bytes. Never publish a compile against
+/// different bytes just because the copy looks old.
+#[cfg(windows)]
+fn remember_root(inv: &Invocation, paths: &Paths, hashes: &mut HashMap<String, Option<HashedInput>>) {
+    let Some((_, root)) = inv.hashed.iter().find(|(flag, _)| *flag == "input") else { return };
+    let stored = paths.norm_input(root);
+    hashes.entry(stored.into_owned()).or_insert_with(|| {
+        let read_started = SystemTime::now();
+        let (data, stamp) = read_input(Path::new(root)).ok()?;
+        Some(HashedInput {
+            sha: hash::hex_of(&data), stamp, read_started,
+            cargo_lint: Some(names_cargo_lint(&data)),
+            static_native_link: Some(source_links_static_native(&data)),
+        })
+    });
+}
+
+/// A rename can preserve last-write time. Check NTFS change time on the
+/// handle we actually read, after reading it.
+#[cfg(windows)]
+fn read_compiled_source(path: &Path, started: SystemTime) -> Result<Vec<u8>, &'static str> {
+    let mut file = fs::File::open(path).map_err(|_| "unreadable source file")?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).map_err(|_| "unreadable source file")?;
+    let id = store::FileIdentity::from_file(&file).ok_or("unknown source identity")?;
+    // Unlike reusing a previous digest, this is a fresh read. A generated
+    // file may have been written immediately before the compiler started.
+    let elapsed = started.duration_since(UNIX_EPOCH).map_err(|_| "unknown source time")?;
+    let start = (elapsed.as_secs() as i64, i64::from(elapsed.subsec_nanos()));
+    if id.len != data.len() as u64 || (id.ctime, id.ctime_nsec) >= start || (id.mtime, id.mtime_nsec) >= start {
+        return Err("source changed during the build");
+    }
+    Ok(data)
+}
+
 /// Did rustc, for the unit recorded in `m`, read exactly what is on disk
 /// and in the environment now? `hashes` remembers the files already hashed:
 /// a crate edited many times has many manifests under one `K1`, and a miss
@@ -10309,6 +10346,9 @@ impl<'a> Unit<'a> {
                 };
                 return Ok((stored, cached.sha.clone()));
             }
+            #[cfg(windows)]
+            let data = read_compiled_source(&real, started)?;
+            #[cfg(not(windows))]
             let data = fs::read(&real).map_err(|_| "unreadable source file")?;
             if self.clippy && names_cargo_lint(&data) {
                 return Err(CARGO_LINTS);
@@ -10317,6 +10357,12 @@ impl<'a> Unit<'a> {
                 return Err("untracked build input");
             }
             let sha = hash::hex_of(&data);
+            #[cfg(windows)]
+            if let Some(previous) = prev_hashes.get(stored.as_ref())
+                && previous.as_ref().map(|h| &h.sha) != Some(&sha)
+            {
+                return Err("source changed during the build");
+            }
             let stored = match stored {
                 Cow::Borrowed(_) => file.as_ref().to_owned(),
                 Cow::Owned(s) => s,
@@ -12423,6 +12469,8 @@ fn run_unit(
                             log_hash_stats(ctx, inv, 0, extern_hashes);
                             return UnitResult { code: 0, backend: initial_backend };
                         }
+                        #[cfg(windows)]
+                        remember_root(inv, &paths, &mut hashes);
                         let (res, outcome) = unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes, linker_fallback.as_ref(), dev_dylib_fallback.as_ref());
                         guard.finish(outcome);
                         if res.code == 0 {
@@ -12484,6 +12532,10 @@ fn run_unit(
             log_hash_stats(ctx, inv, 0, extern_hashes);
             return UnitResult { code: 0, backend: initial_backend };
         }
+    }
+    #[cfg(windows)]
+    if why_not.is_none() {
+        remember_root(inv, &paths, &mut hashes);
     }
     let res = unit.compile_with_outcome(compiler_cmd, rargs, &extra, why_not, &hashes, linker_fallback.as_ref(), dev_dylib_fallback.as_ref()).0;
     if res.code == 0 {
@@ -17437,6 +17489,57 @@ mod tests {
         assert!(fresh.restore(&fresh.k1, &manifest, &m).unwrap());
         assert_eq!(fs::read(&lib).unwrap(), b"libfoo-abc.rlib");
         assert!(meta.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_old_copy_over_the_crate_root_cannot_publish_the_original_output() {
+        let f = Fixture::new("copy-over-root");
+        let src = f.dir.join("lib.rs");
+        fs::write(&src, b"fn a() {}").unwrap();
+        let cmd = f.cmdline().replace("/reg/foo-1.2.3/src/lib.rs", src.to_str().unwrap());
+        let inv = parse_invocation(&cmd).unwrap();
+        let store = Store::new(&f.ctx.store_root);
+        let unit = Unit {
+            llvm_only_marker: None, uses_forge: false, inline_retry: false,
+            ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: "a".repeat(64),
+            complete: true, build_script: None, sdkroot: None, clippy: false,
+            incr: IncrementalPlan::default(), key_parts: None, report: None, guarded: false,
+        };
+        let mut hashes = HashMap::new();
+        remember_root(&inv, &f.paths, &mut hashes);
+        fs::write(&src, b"fn b() {}").unwrap();
+        fs::write(inv.out_dir.join("foo-abc.d"), format!("foo: {0}\n\n{0}:\n", src.display())).unwrap();
+        // Both times predate this synthetic start, as after CopyFileW.
+        let start = SystemTime::now() + std::time::Duration::from_secs(5);
+        let result = unit.put(start, 1, vec![], b"", b"", &hashes, false, false, None);
+        assert_eq!(result.unwrap_err(), "source changed during the build");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_backdated_source_replacement_cannot_name_the_previous_compile() {
+        use std::time::Duration;
+        let dir = store::test_dir("backdated-source");
+        let src = dir.join("lib.rs");
+        let other = dir.join("next.rs");
+        let started = SystemTime::now();
+        let old = started - Duration::from_secs(3600);
+        fs::write(&src, b"fn a() {}").unwrap();
+        fs::write(&other, b"fn b() {}").unwrap();
+        fs::File::options().write(true).open(&other).unwrap().set_modified(old).unwrap();
+        for rename in [true, false] {
+            if rename {
+                fs::rename(&other, &src).unwrap();
+            } else {
+                fs::write(&src, b"fn c() {}").unwrap();
+                fs::File::options().write(true).open(&src).unwrap().set_modified(old).unwrap();
+            }
+            assert!(fs::metadata(&src).unwrap().modified().unwrap() < started);
+            assert_eq!(read_compiled_source(&src, started), Err("source changed during the build"));
+            assert_eq!(read_compiled_source(&src, SystemTime::now() + Duration::from_secs(5)).unwrap(), fs::read(&src).unwrap());
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// What [`Unit::put`] asks before it reuses a digest of [`inputs_match`]:
