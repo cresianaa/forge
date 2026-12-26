@@ -792,7 +792,8 @@ fn inputs_unchanged(
         return false;
     }
     if key.file_records.is_empty() {
-        return key.files.iter().all(|f| fs::metadata(f).is_ok_and(|md| store::settled(&md, started)));
+        let settled = |f: &PathBuf| native_fs::stat(f).ok().and_then(|file| file.id).is_some_and(|id| id.settled(started));
+        return key.files.iter().all(settled);
     }
     let mut any_unsettled = false;
     for rec in &key.file_records {
@@ -3893,6 +3894,24 @@ mod tests {
         let (c_rel_clk, text_clk2) = make("-O2", &clock_h);
         assert!(key_inner(&c_rel_clk, text_clk2.as_bytes(), &env, true).is_none());
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_with_an_old_time_can_be_new() {
+        // As an archive or a copy leaves it.
+        let dir = crate::store::test_dir("native-old-time");
+        let file = dir.join("a.c");
+        fs::write(&file, "int a;\n").unwrap();
+        let year_2001 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::File::options().write(true).open(&file).unwrap().set_modified(year_2001).unwrap();
+        let c = parsed("-c -o a.o a.c").unwrap();
+        let mut key = key(&c, "gcc", "cc", b"int a;\n", &[], &[], &dir).unwrap();
+        key.files = BTreeSet::from([file]);
+        key.file_records.clear();
+        let now = SystemTime::now();
+        assert!(!inputs_unchanged(Path::new("cc"), &[], &c, &key, now));
+        assert!(inputs_unchanged(Path::new("cc"), &[], &c, &key, now + std::time::Duration::from_secs(10)));
         fs::remove_dir_all(dir).unwrap();
     }
 
