@@ -1,3 +1,4 @@
+#![feature(windows_process_exit_code_from)]
 //! `forge` command-line driver.
 //!
 //! Cargo front-end (see `front.rs`, `wrapper.rs`, `store.rs`):
