@@ -859,6 +859,8 @@ pub(super) fn run(driver: &OsStr, args: &[OsString]) -> i32 {
         eprintln!("forge: {}: compiler not found", driver.display());
         return 127;
     };
+    #[cfg(windows)]
+    let _job = crate::child_job::OwnJob::enter();
     if let Some(status) = cached(&compiler, driver, args) {
         return status;
     }

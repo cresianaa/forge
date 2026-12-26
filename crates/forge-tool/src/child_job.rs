@@ -6,6 +6,7 @@
 
 use std::ffi::c_void;
 use std::io;
+use std::mem::ManuallyDrop;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
@@ -41,6 +42,7 @@ const ERROR_MORE_DATA: i32 = 234;
 const WAIT_TIMEOUT: u32 = 258;
 const EXTENDED_LIMIT_INFORMATION: i32 = 9;
 const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+const BREAKAWAY_OK: u32 = 0x800;
 const CREATE_SUSPENDED: u32 = 0x4;
 
 #[link(name = "kernel32")]
@@ -51,6 +53,7 @@ unsafe extern "system" {
     fn TerminateJobObject(job: *mut c_void, code: u32) -> i32;
     fn QueryInformationJobObject(job: *mut c_void, class: i32, info: *mut c_void, len: u32, returned: *mut u32) -> i32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+    fn GetCurrentProcess() -> *mut c_void;
     fn IsProcessInJob(process: *mut c_void, job: *mut c_void, result: *mut i32) -> i32;
     fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
 }
@@ -275,6 +278,35 @@ impl Drop for Job {
             // It ended. The servers of the linker live on.
             let _ = limit(&self.handle, 0);
         }
+    }
+}
+
+/// Ends whatever this process has started, however deep, when this process
+/// is killed. It stands in for `exec`: a caller that kills the program it
+/// started means the one that does the work.
+///
+/// The process is in the job itself, so a child is in it from the start. The
+/// handle is left to the end of the process, because to close it while the
+/// limit is on would end the process too.
+pub(crate) struct OwnJob(ManuallyDrop<OwnedHandle>);
+
+impl OwnJob {
+    /// `None` where a job cannot be had, as inside one that allows no other
+    /// on an old Windows.
+    pub(crate) fn enter() -> Option<Self> {
+        let job = Self(ManuallyDrop::new(create().ok()?));
+        // A child that asks to leave the job of its parent still can.
+        limit(&job.0, KILL_ON_JOB_CLOSE | BREAKAWAY_OK).ok()?;
+        // SAFETY: a valid handle, and the constant that stands for this process.
+        let entered = unsafe { AssignProcessToJobObject(job.0.as_raw_handle(), GetCurrentProcess()) };
+        (entered != 0).then_some(job)
+    }
+}
+
+impl Drop for OwnJob {
+    /// The work is done: a server that it started lives on.
+    fn drop(&mut self) {
+        let _ = limit(&self.0, 0);
     }
 }
 

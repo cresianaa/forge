@@ -2076,6 +2076,66 @@ fn re_inoded_compiler_and_replaced_include_dirs_reuse_cache_and_detect_aliasing(
 #[cfg(windows)]
 mod windows {
     use super::*;
+    use std::io::{Read, Write};
+    use std::process::{Child, Stdio};
+
+    /// Starts an alias whose compiler runs `after` when it is done. Every
+    /// process below it has `stdout`, so its end is the end of all.
+    fn start(f: &Fixture, args: &[&str], after: &str) -> Child {
+        f.write("after.bat", after);
+        Command::new(f.dir.join("cache/native-wrappers/x/cc.exe"))
+            .args(args)
+            .current_dir(f.dir.join("src"))
+            .env("PATH", &f.path)
+            .env("__FORGE_NATIVE_STORE", f.dir.join("native-cache"))
+            .env("__FORGE_SESSION", f.dir.join("session"))
+            .env("FORGE_TEST_AFTER_COMPILE", r".\after.bat")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn wait_for_all(child: &mut Child) {
+        child.stdout.take().unwrap().read_to_end(&mut Vec::new()).unwrap();
+    }
+
+    /// The `cc` crate kills its other compilers once one fails. An orphan
+    /// would write its object over that of the next build.
+    #[test]
+    fn a_compiler_ends_with_its_alias() {
+        let f = Fixture::new("killed");
+        f.write("a.c", "int a(void) { return 1; }\n");
+        f.write("b.c", "int b(void) { return 1; }\n");
+        // The first is cached, the second passed on.
+        for args in [&["-c", "a.c", "-o", "a.o"][..], &["-c", "a.c", "b.c"]] {
+            let running = f.dir.join("src/running");
+            let mut alias = start(&f, args, "@echo x> running\n@ping -n 5 127.0.0.1 > nul\n@echo x> late\n");
+            while !running.exists() {
+                assert!(alias.try_wait().unwrap().is_none());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            alias.kill().unwrap();
+            wait_for_all(&mut alias);
+            assert!(!f.dir.join("src/late").exists(), "{args:?}");
+            fs::remove_file(running).unwrap();
+        }
+    }
+
+    /// Some compiler wrappers start a server that later calls use.
+    #[test]
+    fn what_a_compiler_leaves_running_goes_on() {
+        let f = Fixture::new("server");
+        f.write("a.c", "int a(void) { return 1; }\n");
+        f.write("b.c", "int b(void) { return 1; }\n");
+        f.write("server.bat", "@ping -n 3 127.0.0.1 > nul\n@echo x> served\n");
+        let mut alias = start(&f, &["-c", "a.c", "b.c"], "@start \"\" /b cmd /c .\\server.bat\n");
+        assert!(alias.wait().unwrap().success());
+        let served = f.dir.join("src/served");
+        assert!(!served.exists(), "the alias does not wait for it");
+        wait_for_all(&mut alias);
+        assert!(served.exists());
+    }
 
     #[test]
     fn response_files_are_read() {
@@ -2120,8 +2180,6 @@ mod windows {
 
     #[test]
     fn arguments_and_input_reach_the_compiler_unchanged() {
-        use std::io::Write;
-        use std::process::Stdio;
         let f = Fixture::new("arguments");
         f.write("show.c", "#include <stdio.h>\nint main(void) { puts(TEXT); return 3; }\n");
         // The second is passed on: a compilation and link in one, with a
