@@ -88,7 +88,7 @@ another path) is conditional:
 | Path | Cache it? | Why |
 |---|---|---|
 | What `forge store path` prints (`$FORGE_HOME/store` by default) | Yes, the one that matters | Compiled units and their output blobs |
-| `$FORGE_HOME/native-cache` | Only if build scripts compile C/C++ | C/C++ and assembly objects from build scripts. Used on Unix only, when `ccache` is not on `PATH` or `FORGE_NATIVE_CACHE=1` is set; `FORGE_NATIVE_CACHE=0` and `--no-store` turn it off. It stays under `$FORGE_HOME` when `FORGE_STORE` or `[store] path` moves the store |
+| `$FORGE_HOME/native-cache` | Only if build scripts compile C/C++ | C/C++ and assembly objects from build scripts. Used when `ccache` is not on `PATH` or `FORGE_NATIVE_CACHE=1` is set, on Windows only for MinGW compilers (not `cl.exe`); `FORGE_NATIVE_CACHE=0` and `--no-store` turn it off. It stays under `$FORGE_HOME` when `FORGE_STORE` or `[store] path` moves the store |
 | `$FORGE_HOME/cache` | No | `rustc` probe answers and compiler wrappers, keyed by the path, size, inode and timestamps of the installed tools, which a fresh runner changes |
 | `$FORGE_HOME/index-cache` | Only for `forge outdated --offline` | crates.io index responses that `forge outdated` saves and reads. `forge audit` does not use it |
 | `$FORGE_HOME/advisory-db` | Optional, for `forge audit` | Shallow clone of the RustSec advisory database, refreshed at most hourly (`--no-fetch` stays offline) |
@@ -186,7 +186,7 @@ not hardlinked or CoW-shared on the filesystem to `<digest>.zst`. `--max-size`
 keeps the 30-day limit too.
 
 The cap applies to each store on its own. One `forge store gc` collects the
-active store (what `forge store path` prints) and then, on Unix, the C/C++
+active store (what `forge store path` prints) and then the C/C++
 object cache in `$FORGE_HOME/native-cache`, each down to the cap. With both in
 the cache entry, `--max-size 2G` can leave up to 4 GB. Stores of other
 projects (`[store.projects]`, another `FORGE_STORE`) are not collected by that
@@ -298,7 +298,7 @@ before deciding whether to move Clippy onto `forge clippy`.
 | Lockfile | `--locked` | Reproducible dependency set and stable cache keys |
 | Jobs | `--jobs` (or `FORGE_JOBS`) set to the runner's cores | Forge shares one CPU budget across builds on the machine |
 | Store | Cache what `forge store path` prints between runs | Turns the second run into hits |
-| Native object cache | Cache `$FORGE_HOME/native-cache` only if build scripts compile C/C++ | Unix only, and unused when `ccache` is on `PATH` |
+| Native object cache | Cache `$FORGE_HOME/native-cache` only if build scripts compile C/C++ | Unused when `ccache` is on `PATH`, and for `cl.exe` |
 | `target/` | Do not cache it | The store already makes it disposable, and caching it duplicates data |
 | Cache save | Trusted runs on the default branch only | Manifests are unsigned; a store written by pull-request code must not be restored |
 | GC | `forge store gc --max-size` before saving; leave `[store] max_size` unset | Deterministic, and fits the cache budget; the cap applies to each store separately |

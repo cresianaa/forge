@@ -645,7 +645,7 @@ Three release builds of `forge-tool` at once (M4 Pro, 14 cores, AC, no store):
 One build alone takes 8.6 s in `auto` and 6.8 s in `max` (6.7 to 7.3 s before).
 Counts are samples of running threads every 0.1 s; the budgets are 10 and 5.
 
-On Unix, Forge caches the C, C++ and assembly objects that Cargo build
+Forge caches the C, C++ and assembly objects that Cargo build
 scripts compile. Nothing needs to be installed: without `ccache` on `PATH`,
 the objects are kept in `$FORGE_HOME/native-cache`. A second worktree that
 builds bundled SQLite, `ring` or `aws-lc` runs the build scripts and compiles
@@ -678,7 +678,7 @@ no C file. This covers compiler calls that resolve `cc`, `c++`, `clang`,
   compiled`); `forge store status` shows the cache and `forge store gc` prunes
   it with the same limits as the store (`--max-size` applies to each).
 
-With `ccache` on `PATH`, Forge uses it instead, and `ccache --show-stats`
+With `ccache` on `PATH`, Forge uses it instead on Unix, and `ccache --show-stats`
 reports its hits. `FORGE_NATIVE_CACHE=1` takes the built-in cache even then,
 and `FORGE_NATIVE_CACHE=0` or `--no-store` turns both off. Cargo still runs
 build scripts in a fresh target directory.
@@ -693,7 +693,35 @@ CCACHE_COMPILERCHECK=content CCACHE_NODIRECT=1 FORGE_NATIVE_CACHE=0 \
 forge build --release
 ```
 
-On Windows, a project using cc-rs with MinGW `gcc` and `g++` can opt in
+**C and C++ objects on Windows.** The same cache serves MinGW compilers,
+which cc-rs runs for `*-windows-gnu` targets. A clean debug build of
+`aws-lc-sys` and bundled SQLite took 34 to 38 s without it and 6 to 9 s with
+every object in it (Ryzen 5 5600). What is different there:
+
+* An alias is a hard link of `forge.exe` named `gcc.exe`, `cc.exe`, ..., in a
+  directory below `$FORGE_HOME/cache/native-wrappers` whose name covers the
+  executable, or a copy where Forge is on another volume. The directories of a
+  Forge that has been replaced are removed when new ones are made. Only names
+  whose compiler is on `PATH` get an alias, and `cl.exe` never does.
+* There is no `exec`: what is not cached runs as a child process with the
+  same standard streams, exit code and command line, byte for byte.
+* A response file (`@args`) is read, and is an input like any other. One that
+  versions of the compilers read in different ways goes to the compiler
+  unread, as do arguments with `*` or `?`, which a MinGW program expands.
+* The compiler's identity covers `gcc.exe`, `cc1.exe`, `cc1plus.exe`, `as.exe`
+  and every DLL they load that is not part of Windows.
+* gcc writes one directory in several spellings (`C:\a\b`, `C:/a/b`), so an
+  object is searched for all of them before it is shared between worktrees. A
+  worktree or target directory with a blank or a letter outside ASCII in its
+  path keeps its objects to itself: they are reused there, and only there.
+* Only gcc skips the preprocessor on a hit. clang on Windows looks for the
+  headers of Visual Studio and the SDK in ways the cache does not follow, so
+  it preprocesses each time. Compilers of MSYS and Cygwin, which have Unix
+  paths, are not cached.
+* `ccache` on `PATH` is left to those who set it up: Forge neither runs it nor
+  caches the objects itself, unless `FORGE_NATIVE_CACHE=1` is set.
+
+To use `ccache` with cc-rs and MinGW `gcc` and `g++`, set it as the compiler
 for that target from PowerShell. This configuration preprocesses headers on
 each build and includes the compiler driver, C and C++ frontends, and
 assembler contents in the native cache check.
