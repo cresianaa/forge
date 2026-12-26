@@ -37,6 +37,31 @@ where
 
 impl<I: ExactSizeIterator + Clone> Eq for RelocList<I> where I::Item: Eq {}
 
+/// A hash-map key hashed beforehand, on another thread.
+struct Hashed<K>(u64, K);
+
+impl<K: Hash> Hashed<K> {
+    fn new(key: K) -> Self {
+        let mut h = rustc_hash::FxHasher::default();
+        key.hash(&mut h);
+        Self(h.finish(), key)
+    }
+}
+
+impl<K> Hash for Hashed<K> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0);
+    }
+}
+
+impl<K: PartialEq> PartialEq for Hashed<K> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0 && self.1 == other.1
+    }
+}
+
+impl<K: Eq> Eq for Hashed<K> {}
+
 /// Name prefix of the anonymous constant allocations made by the rustc
 /// frontend (string literals, vtables, promoted constants). Their address
 /// is not significant, so identical ones are merged, and their symbols are
@@ -104,7 +129,7 @@ fn refine(
     slot: &[u32],
     f_ok: &[bool],
     d_ok: &[bool],
-    tag: &dyn Fn(usize) -> u32,
+    tag: &(dyn Fn(usize) -> u32 + Sync),
 ) -> Option<(Vec<u32>, Vec<u32>)> {
     const MAX_ROUNDS: usize = 64;
     let (nf, nd) = (funcs.len(), decls.datas.len());
@@ -113,11 +138,11 @@ fn refine(
     // The relocations with the targets that may fold left out (they are
     // compared by class below).
     {
-        let mut seen = FxHashMap::with_capacity_and_hasher(nf, Default::default());
-        for (k, (_, cf)) in funcs.iter().enumerate() {
+        let keys = forge_ir::threads::map(nf, |k| {
             if !f_ok[k] {
-                continue;
+                return None;
             }
+            let cf = &funcs[k].1;
             let relocs = RelocList(cf.relocs.iter().copied().map(|mut r| {
                 r.target = match r.target {
                     RelocTarget::Func(f) if slot[f.index()] != u32::MAX => RelocTarget::Func(FuncId(0)),
@@ -126,15 +151,21 @@ fn refine(
                 };
                 r
             }));
-            class[k] = *seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], cf.align, tag(k), (&cf.jump_tables[..], &cf.constants[..]))).or_insert(k as u32);
+            Some(Hashed::new((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], cf.align, tag(k), (&cf.jump_tables[..], &cf.constants[..]))))
+        });
+        let mut seen = FxHashMap::with_capacity_and_hasher(nf, Default::default());
+        for (k, key) in keys.into_iter().enumerate() {
+            if let Some(key) = key {
+                class[k] = *seen.entry(key).or_insert(k as u32);
+            }
         }
     }
     {
-        let mut seen = FxHashMap::with_capacity_and_hasher(nd, Default::default());
-        for (i, d) in decls.datas.iter().enumerate() {
+        let keys = forge_ir::threads::map(nd, |i| {
             if !d_ok[i] {
-                continue;
+                return None;
             }
+            let d = &decls.datas[i];
             let relocs = RelocList(d.relocs.iter().copied().map(|mut r| {
                 r.target = match r.target {
                     IrSymbol::Func(f) if slot[f.index()] != u32::MAX => IrSymbol::Func(FuncId(0)),
@@ -143,7 +174,13 @@ fn refine(
                 };
                 r
             }));
-            class[nf + i] = *seen.entry((&d.bytes[..], relocs, d.align)).or_insert((nf + i) as u32);
+            Some(Hashed::new((&d.bytes[..], relocs, d.align)))
+        });
+        let mut seen = FxHashMap::with_capacity_and_hasher(nd, Default::default());
+        for (i, key) in keys.into_iter().enumerate() {
+            if let Some(key) = key {
+                class[nf + i] = *seen.entry(key).or_insert((nf + i) as u32);
+            }
         }
     }
     // Only a class with multiple members and relocations can split. Include
@@ -241,7 +278,7 @@ fn fixed_point(
     slot: &[u32],
     f_ok: &[bool],
     d_ok: &[bool],
-    tag: &dyn Fn(usize) -> u32,
+    tag: &(dyn Fn(usize) -> u32 + Sync),
 ) -> (Vec<u32>, Vec<u32>) {
     let mut fcanon: Vec<u32> = (0..funcs.len() as u32).collect();
     let mut dcanon: Vec<u32> = (0..decls.datas.len() as u32).collect();

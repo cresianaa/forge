@@ -91,17 +91,16 @@ fn shorten_item_paths<'a>(
     fcanon: &[u32],
     names: &mut LocalNames<'a>,
 ) {
+    // (Demangling every name is what takes the time.)
+    let paths = forge_ir::threads::map(funcs.len(), |k| {
+        let d = decls.func(funcs[k].0);
+        let local = fcanon[k] == k as u32 && d.linkage == Linkage::Local;
+        item_path(&d.name).filter(|path| local && decls.func_by_name(path).is_none() && decls.data_by_name(path).is_none())
+    });
     let mut owners = FxHashMap::default();
-    for (k, (id, _)) in funcs.iter().enumerate() {
-        if fcanon[k] != k as u32 {
-            continue;
-        }
+    for ((id, _), path) in funcs.iter().zip(paths) {
         let d = decls.func(*id);
-        if d.linkage == Linkage::Local
-            && let Some(path) = item_path(&d.name)
-            && decls.func_by_name(path).is_none()
-            && decls.data_by_name(path).is_none()
-        {
+        if let Some(path) = path {
             // Reserve the shortened name for one definition. Keeping the
             // longest removable suffix saves the most string-table bytes.
             owners

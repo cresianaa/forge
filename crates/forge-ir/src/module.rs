@@ -1328,10 +1328,21 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
     let functions = mods.iter().map(|m| m.defined_funcs().count()).sum();
     let data = mods.iter().map(|m| m.decls.datas.iter().filter(|d| d.linkage == Linkage::Local).count()).sum();
     out.decls.funcs.reserve(functions);
+    // (Room for what the optimizer adds too: moving 80,000 bodies to a larger
+    // table takes a tenth of a second.)
+    out.bodies.reserve(functions + functions / 4);
     out.decls.func_names.reserve(functions);
     out.decls.datas.reserve(data);
     out.decls.data_names.reserve(data);
-    for (number, m) in mods.into_iter().enumerate() {
+    // The hashes of all names, by module: the only part of putting the
+    // declarations together that needs no order.
+    let hashes = crate::threads::map_ranges(mods.len(), 1, |r| {
+        let d = &mods[r.start].decls;
+        let funcs: Vec<u64> = d.funcs.iter().map(|f| hash_name(&f.name)).collect();
+        let datas: Vec<u64> = d.datas.iter().map(|d| hash_name(&d.name)).collect();
+        (funcs, datas)
+    });
+    for (number, (m, (func_hashes, data_hashes))) in mods.into_iter().zip(hashes).enumerate() {
         let Module { mut decls, mut bodies } = m;
         let debug = decls.debug.take();
         if let Some(d) = &debug {
@@ -1371,7 +1382,7 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
         let mut superseded: FxHashMap<FuncId, Signature> = FxHashMap::default();
         for (i, d) in funcs.into_iter().enumerate() {
             let defined = bodies[i].is_some();
-            let hash = hash_name(&d.name);
+            let hash = func_hashes[i];
             let existing = out.decls.func_names.get_with_hash(&d.name, hash, |idx| out.decls.funcs[idx].name.as_str()).map(FuncId);
             let sig_diff = existing.and_then(|e| {
                 let prev = &out.decls.funcs[e.index()].sig;
@@ -1551,7 +1562,7 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
             let bytes = std::mem::take(&mut d.bytes);
             let relocs = std::mem::take(&mut d.relocs);
             let mut keep = d.linkage.is_definition();
-            let hash = hash_name(&d.name);
+            let hash = data_hashes[di];
             let existing = out.decls.data_names.get_with_hash(&d.name, hash, |idx| out.decls.datas[idx].name.as_str()).map(DataId);
             let id = match existing {
                 None => out.decls.push_data_unique_hash(d, hash),
