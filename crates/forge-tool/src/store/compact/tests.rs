@@ -387,6 +387,27 @@ mod windows {
         f.assert_nothing_staged();
     }
 
+    #[test]
+    fn a_scanner_that_holds_the_new_file_does_not_stop_it_from_being_stored() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 1;
+        let dir = test_dir("compact-scanned");
+        fs::create_dir_all(&dir).unwrap();
+        let (tmp, zst) = (dir.join("tmp"), dir.join("blob.zst"));
+        fs::write(&tmp, b"frame").unwrap();
+        let scanner = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&tmp).unwrap();
+        assert!(fs::rename(&tmp, &zst).is_err(), "the scanner has to block a rename");
+        assert!(!publish_compressed(&tmp, &zst).unwrap());
+        drop(scanner);
+        assert_eq!(fs::read(&zst).unwrap(), b"frame");
+
+        // Without one the file is moved, also over a damaged one.
+        fs::write(&tmp, b"other").unwrap();
+        assert!(publish_compressed(&tmp, &zst).unwrap());
+        assert_eq!((fs::read(&zst).unwrap().as_slice(), tmp.exists()), (b"other".as_slice(), false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// `compact /c` on the store's folder gives every new file the
     /// attribute; a compressed one must not have it.
     #[test]

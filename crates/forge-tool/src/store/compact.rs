@@ -159,8 +159,9 @@ impl Store {
         }
         // Over a damaged file, or one another build has put there since:
         // whoever has that one open reads it to its end.
-        match self.with_store_parent(&zst, || fs::rename(&tmp.path, &zst)) {
-            Ok(()) => tmp.disarm(),
+        match self.with_store_parent(&zst, || publish_compressed(&tmp.path, &zst)) {
+            Ok(true) => tmp.disarm(),
+            Ok(false) => {}
             Err(e) => self.has_compressed(&zst, sha, len).map_err(|_| e)?,
         }
         Ok(true)
@@ -240,6 +241,17 @@ impl Store {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "a part does not match its hash"));
         }
         Ok(())
+    }
+}
+
+/// Gives the finished file `tmp` the name `zst`. Whether `tmp` is gone:
+/// Windows refuses to rename a file that a virus scanner or an indexer holds
+/// open, but not to link it, as raw files are published.
+#[cfg(windows)]
+fn publish_compressed(tmp: &Path, zst: &Path) -> io::Result<bool> {
+    match fs::rename(tmp, zst) {
+        Ok(()) => Ok(true),
+        Err(e) => fs::hard_link(tmp, zst).map(|()| false).map_err(|_| e),
     }
 }
 

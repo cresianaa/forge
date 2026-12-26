@@ -1604,8 +1604,8 @@ member wraps it in a small object file. There the store keeps no file for it.
 The manifest has a `part` line instead of its `out` line: the digest and the
 size of the `.rmeta`, the digest of the `.rlib` and the offset in it. A hit
 writes both files in one pass over the `.rlib` and publishes neither unless
-both digests are right. With an S3 store configured, which knows only whole
-files, both are stored. A Forge that does not know `part` lines reads such a
+both digests are right. A build that uses an S3 store, which knows only whole
+files, stores both. A Forge that does not know `part` lines reads such a
 manifest as damaged, as with `final-link` above.
 
 `FORGE_STORE_COMPRESS=0` stores plain files, one per output, as on every other
