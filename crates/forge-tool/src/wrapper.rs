@@ -3105,13 +3105,16 @@ fn source_links_static_native(data: &[u8]) -> bool {
 
 /// Upper bounds on external native library search directories before failing
 /// closed to avoid unbounded build-time hashing on giant SDK or toolchain dirs.
-const MAX_EXTERNAL_LIB_ENTRIES: usize = 512;
+/// `winapi-x86_64-pc-windows-gnu` alone has 1416 import libraries (55 MB).
+const MAX_EXTERNAL_LIB_ENTRIES: usize = 4096;
 const MAX_EXTERNAL_LIB_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ExternalLibKind {
     Archive,
     Dylib,
+    /// A linker script, before [`script_names_siblings`] has judged it.
+    Script,
 }
 
 enum ExternalDirEntry {
@@ -3125,6 +3128,8 @@ fn classify_library_header(header: &[u8], apple: bool) -> Option<ExternalLibKind
     }
     if header.starts_with(b"!<arch>\n") {
         Some(ExternalLibKind::Archive)
+    } else if header.starts_with(b"INPUT(") {
+        Some(ExternalLibKind::Script)
     } else if is_valid_dylib_magic_bytes(header, apple) {
         Some(ExternalLibKind::Dylib)
     } else {
@@ -3161,6 +3166,26 @@ fn peek_library_kind(path: &Path, apple: bool) -> Option<ExternalLibKind> {
         }
     }
     classify_library_header(&header[..read], apple)
+}
+
+/// Whether a linker script is one `INPUT(...)` of files in its own directory,
+/// which is hashed whole. `winapi-x86_64-pc-windows-gnu` has twelve of these.
+fn script_names_siblings(path: &Path, entries: &[(OsString, ExternalDirEntry)]) -> bool {
+    const MAX_SCRIPT_BYTES: u64 = 64 * 1024;
+    let mut text = String::new();
+    let read = open_library_file(path).and_then(|file| file.take(MAX_SCRIPT_BYTES + 1).read_to_string(&mut text));
+    if read.is_err() || text.len() as u64 > MAX_SCRIPT_BYTES {
+        return false;
+    }
+    let Some(names) = text.trim_end().strip_prefix("INPUT(").and_then(|rest| rest.strip_suffix(')')) else {
+        return false;
+    };
+    names.split_ascii_whitespace().all(|name| {
+        name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            && entries
+                .binary_search_by(|(entry, _)| entry.as_os_str().cmp(std::ffi::OsStr::new(name)))
+                .is_ok_and(|i| matches!(entries[i].1, ExternalDirEntry::File { .. }))
+    })
 }
 
 fn hash_library_streaming(
@@ -3367,8 +3392,9 @@ fn external_archive_dir(dir: &Path, memo: Option<&Path>) -> Option<String> {
 /// and a directory tag because the linker's `-L` lookup does not recurse.
 /// Regular files and file symlinks must be a normal `ar` archive
 /// (`!<arch>\n`) or have the target's shared-library magic (Mach-O for Apple
-/// targets, ELF otherwise), and their full bytes are stream-hashed. Thin
-/// archives, linker scripts, unknown regular files, broken links,
+/// targets, ELF otherwise), or a linker script that only names files of the
+/// same directory, and their full bytes are stream-hashed. Thin archives,
+/// other linker scripts, unknown regular files, broken links,
 /// non-file/non-dir entries, and directories exceeding safe entry-count or
 /// byte bounds fail closed in Pass 1 before any full file is read so the unit
 /// stays unkeyed. Every library entry is hashed, not only explicit `-l` names,
@@ -3416,7 +3442,11 @@ fn external_lib_dir_with(
         match entry {
             ExternalDirEntry::Dir => kinds.push(None),
             ExternalDirEntry::File { resolved, .. } => {
-                kinds.push(Some(peek_library_kind(resolved, apple)?));
+                let kind = peek_library_kind(resolved, apple)?;
+                if kind == ExternalLibKind::Script && !script_names_siblings(resolved, &entries) {
+                    return None;
+                }
+                kinds.push(Some(kind));
             }
         }
     }
@@ -3453,6 +3483,20 @@ fn external_lib_dir_with(
         let _ = write_artifact_record(&memo.join(&memo_name), &digest);
     }
     Some(digest)
+}
+
+/// `flags` with winapi's libraries and `--cfg`s in one order: its build script
+/// walks a `HashMap`, so each run of it gives them in another one. Neither
+/// order means anything to rustc or to the linker (import libraries only).
+fn in_winapi_order<'a>(flags: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let mut flags = flags.to_vec();
+    let library = |(flag, value): &(&str, &str)| *flag == "-l" && value.starts_with("dylib=winapi_");
+    if flags.iter().any(library) {
+        for run in flags.chunk_by_mut(|a, b| (library(a) && library(b)) || (a.0 == "--cfg" && b.0 == "--cfg")) {
+            run.sort_unstable();
+        }
+    }
+    flags
 }
 
 /// Validate one rustc `-l` value for [`external_lib_dir_key`]. The external
@@ -3719,7 +3763,7 @@ fn build_script_inputs(out: &Path, paths: &Paths, manifest_dir: Option<&str>, co
             }
             _ => return None,
         }
-        let mut directives = String::new();
+        let mut directives = Vec::new();
         for line in BufReader::new(fs::File::open(path).ok()?).lines() {
             let line = line.ok()?;
             // Cargo trims Unicode whitespace too (`str::trim`), not just ASCII.
@@ -3729,10 +3773,18 @@ fn build_script_inputs(out: &Path, paths: &Paths, manifest_dir: Option<&str>, co
                 watches.insert(watch.trim_end().to_owned());
             } else if !instruction.starts_with("rerun-if-env-changed=") {
                 // Linker arguments and other directives can depend on their order.
-                directives.push_str(&line);
-                directives.push('\n');
+                directives.push(line + "\n");
             }
         }
+        // Except winapi's, which come from a `HashMap`: see
+        // [`in_winapi_order`]. The order of `--cfg`s is nothing.
+        let unordered = |line: &String| {
+            ["cargo:rustc-cfg=", "cargo:rustc-link-lib=dylib=winapi_"].iter().position(|prefix| line.starts_with(prefix))
+        };
+        for run in directives.chunk_by_mut(|a, b| unordered(a).is_some() && unordered(a) == unordered(b)) {
+            run.sort_unstable();
+        }
+        let directives = directives.concat();
         fields.push(paths.norm(&directives).into_owned());
     }
     // An empty transcript is valid. Without either layout we cannot know
@@ -4831,7 +4883,7 @@ fn key_with_items(
     let mut linker_next = None;
     input(&h, &section);
     h.field("args");
-    for (flag, value) in &inv.hashed {
+    for (flag, value) in &in_winapi_order(&inv.hashed) {
         input(&h, &|| explain_flag(flag, value));
         h.field(flag);
         // Only the source: a path in any other flag may reach the output.
@@ -16321,6 +16373,66 @@ mod tests {
         );
         assert!(result.is_some());
         assert_eq!(hashed_files, 2);
+    }
+
+    #[test]
+    fn the_random_order_of_winapi_libraries_is_not_in_the_key() {
+        let f = Fixture::new("winapi-order");
+        let key = |libraries: &str| {
+            let cmd = format!("{} {libraries}", f.cmdline());
+            let inv = parse_invocation(&cmd).unwrap();
+            level1_key(&f.ctx, &inv, "/project", &f.paths, &f.env, &[], true).0
+        };
+        let first = key("-l dylib=winapi_ntdll -l dylib=winapi_user32");
+        assert_eq!(first, key("-l dylib=winapi_user32 -l dylib=winapi_ntdll"));
+        assert_ne!(first, key("-l dylib=winapi_user32"));
+        let library = "-l dylib=winapi_ntdll";
+        assert_eq!(key(&format!("--cfg a --cfg b {library}")), key(&format!("--cfg b --cfg a {library}")));
+        assert_ne!(key(&format!("--cfg a --cfg b {library}")), key(&format!("--cfg a {library}")));
+        // Nor is it when cargo's record of the build script has it.
+        let out = f.dir.join("target/debug/build/winapi/0/out");
+        fs::create_dir_all(&out).unwrap();
+        let fields = |lines: &[&str]| {
+            fs::write(out.with_file_name("output"), lines.join("\n")).unwrap();
+            build_script_inputs(&out, &f.paths, None, None).unwrap().fields
+        };
+        let (cfg, lib) = (["cargo:rustc-cfg=a", "cargo:rustc-cfg=b"], ["cargo:rustc-link-lib=dylib=winapi_a", "cargo:rustc-link-lib=dylib=winapi_b"]);
+        let first = fields(&[cfg[0], cfg[1], lib[0], lib[1]]);
+        assert_eq!(first, fields(&[cfg[1], cfg[0], lib[1], lib[0]]));
+        assert_ne!(first, fields(&[cfg[0], lib[0], lib[1]]));
+        let plain = ["cargo:rustc-link-lib=a", "cargo:rustc-link-lib=b"];
+        assert_ne!(fields(&plain), fields(&[plain[1], plain[0]]));
+        // The order of any other library may matter to the linker.
+        assert_ne!(key("-l dylib=a -l dylib=b"), key("-l dylib=b -l dylib=a"));
+    }
+
+    #[test]
+    fn external_native_dir_takes_scripts_that_name_their_neighbours() {
+        let f = Fixture::new("external-native-script");
+        let dir = f.dir.join("ext-libs");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("libone.a"), b"!<arch>\nv1").unwrap();
+        fs::write(dir.join("libtwo.a"), b"!<arch>\nv1").unwrap();
+        let script = |text: &str| {
+            fs::write(dir.join("liball.a"), text).unwrap();
+            external_lib_dir(&dir, false, None)
+        };
+        let both = script("INPUT(\nlibone.a\nlibtwo.a\n)\n").unwrap();
+        // The script and what it names are both in the key.
+        assert_ne!(script("INPUT(libone.a)\n").unwrap(), both);
+        fs::write(dir.join("libtwo.a"), b"!<arch>\nv2").unwrap();
+        assert_ne!(script("INPUT(\nlibone.a\nlibtwo.a\n)\n").unwrap(), both);
+        for outside in [
+            "INPUT(libgone.a)",
+            "INPUT(../libone.a)",
+            "INPUT(/ext/libone.a)",
+            "INPUT(-lone)",
+            "INPUT(libone.a) INPUT(/ext/a.o)",
+            "INPUT(libone.a) GROUP(libtwo.a)",
+            "INPUT(libone.a",
+        ] {
+            assert_eq!(script(outside), None, "{outside}");
+        }
     }
 
     #[test]
