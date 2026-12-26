@@ -17,31 +17,64 @@
 //!
 //! `FORGE_NO_MONO_AHEAD=1` leaves the walk to the collector.
 
-use std::collections::VecDeque;
 use std::hash::{BuildHasher, BuildHasherDefault};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use rustc_data_structures::fx::{FxHashSet, FxHasher};
-use rustc_data_structures::sync::{DynSend, DynSync, is_dyn_thread_safe, par_for_each_in};
-use rustc_hir::def_id::DefId;
+use rustc_data_structures::sync::{DynSend, DynSync, is_dyn_thread_safe, par_join};
 use rustc_middle::mono::{CollectionMode, MonoItem};
 use rustc_middle::ty::{Instance, TyCtxt};
 use rustc_span::{DUMMY_SP, Span};
 
-/// How often the way to a function may go through instances of one generic
-/// function. A function that instantiates itself with ever larger types has
-/// no last instance: the collector says so, after its own much deeper walk
-/// (which also makes the ones left out here for this).
-const MAX_NESTED: usize = 8;
+/// How often the types of one function may grow on the way to an instance of
+/// it. A function that instantiates itself with ever larger types has no last
+/// instance, and several that do so in turn have ever more of them from one
+/// step to the next. The collector says so, after a walk that follows one way
+/// at a time. So when a way looks like that, all threads stop here, and the
+/// collector goes on alone. (Being on the way many times is nothing unusual:
+/// the drop of a value drops its fields, an iterator calls the one it adapts.
+/// But there the types get smaller.)
+const MAX_GROWTH: usize = 8;
+
+/// They stop after this many functions too: a large program has 100,000.
+const MAX_VISITS: usize = 1_000_000;
 
 /// How many functions a thread visits before it shares what it found.
-const VISIT_CHUNK: usize = 64;
+const VISIT_CHUNK: usize = 32;
 
-/// The way from `main` to a function: the generic functions on it.
-struct Way {
-    def: DefId,
-    from: Option<Arc<Way>>,
+/// The way from `main` to a function: the functions on it.
+struct Way<'tcx> {
+    instance: Instance<'tcx>,
+    from: Option<Arc<Way<'tcx>>>,
+}
+
+/// How many different types and constants `instance` is made with.
+fn size(instance: Instance<'_>) -> usize {
+    instance.args.iter().map(|arg| arg.walk().count()).sum()
+}
+
+/// Whether `instance`, reached by `way`, is one of a function that seems to
+/// have no last instance. (More than `limit` of them on one way are an error.)
+fn grows<'tcx>(way: Option<&Way<'tcx>>, instance: Instance<'tcx>, limit: usize) -> bool {
+    let def = instance.def_id();
+    let mut same = Vec::new();
+    for w in std::iter::successors(way, |w| w.from.as_deref()) {
+        if w.instance.def_id() == def {
+            same.push(w.instance);
+        }
+    }
+    if same.len() < MAX_GROWTH.min(limit) {
+        return false;
+    }
+    let (mut largest, mut growth) = (0, 0);
+    for size in same.iter().rev().copied().chain([instance]).map(size) {
+        if size > largest {
+            (largest, growth) = (size, growth + 1);
+        }
+    }
+    growth > MAX_GROWTH || same.len() >= limit
 }
 
 /// A function to visit, and the first place seen that uses it.
@@ -49,7 +82,7 @@ struct Way {
 struct Visit<'tcx> {
     instance: Instance<'tcx>,
     span: Span,
-    from: Option<Arc<Way>>,
+    from: Option<Arc<Way<'tcx>>>,
 }
 
 /// A set of functions that threads add to at once.
@@ -81,12 +114,33 @@ impl<'tcx> Seen<'tcx> {
     }
 }
 
+/// Whether the rest is left to the collector: a function [`grows`], there are
+/// too many, or one has an error.
+struct Stop {
+    recursion_limit: usize,
+    visits: AtomicUsize,
+    stopped: AtomicBool,
+}
+
+impl Stop {
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+}
+
 /// What the collector will ask of `visit` in `mode`: the functions it uses,
 /// and those it mentions.
-fn items_of<'tcx>(tcx: TyCtxt<'tcx>, visit: &Visit<'tcx>, mode: CollectionMode) -> [Vec<Visit<'tcx>>; 2] {
+fn items_of<'tcx>(tcx: TyCtxt<'tcx>, visit: &Visit<'tcx>, mode: CollectionMode, stop: &Stop) -> [Vec<Visit<'tcx>>; 2] {
     let Visit { instance, span, ref from } = *visit;
-    let def = instance.def_id();
-    if std::iter::successors(from.as_deref(), |w| w.from.as_deref()).filter(|w| w.def == def).count() >= MAX_NESTED {
+    if stop.stopped() {
+        return Default::default();
+    }
+    if stop.visits.fetch_add(1, Ordering::Relaxed) >= MAX_VISITS || grows(from.as_deref(), instance, stop.recursion_limit) {
+        stop.stop();
         return Default::default();
     }
     let errors = tcx.dcx().err_count_on_current_thread();
@@ -94,12 +148,19 @@ fn items_of<'tcx>(tcx: TyCtxt<'tcx>, visit: &Visit<'tcx>, mode: CollectionMode) 
     // The collector adds this note to the errors of a query it was the first
     // to make.
     let item = MonoItem::Fn(instance);
-    if tcx.dcx().err_count_on_current_thread() > errors && item.is_generic_fn() && item.is_user_defined() {
-        tcx.dcx().span_note(span, format!("the above error was encountered while instantiating `fn {instance}`"));
+    if tcx.dcx().err_count_on_current_thread() > errors {
+        if item.is_generic_fn() && item.is_user_defined() {
+            tcx.dcx().span_note(span, format!("the above error was encountered while instantiating `fn {instance}`"));
+        }
+        // Any others are found in the order of the collector.
+        stop.stop();
     }
     // (An error here is one the collector reports.)
-    let Ok((used, mentioned)) = items else { return Default::default() };
-    let way = Arc::new(Way { def, from: from.clone() });
+    let Ok((used, mentioned)) = items else {
+        stop.stop();
+        return Default::default();
+    };
+    let way = Arc::new(Way { instance, from: from.clone() });
     [used, mentioned].map(|items| {
         let functions = items.iter().filter_map(|item| match item.node {
             MonoItem::Fn(instance) => Some(Visit { instance, span: item.span, from: Some(way.clone()) }),
@@ -111,18 +172,25 @@ fn items_of<'tcx>(tcx: TyCtxt<'tcx>, visit: &Visit<'tcx>, mode: CollectionMode) 
 
 /// Visits everything reached from `visits` on the threads of the frontend.
 /// `visit` returns the functions to visit next.
-fn walk<'tcx>(mut visits: Vec<Visit<'tcx>>, visit: impl Fn(Visit<'tcx>) -> Vec<Visit<'tcx>> + DynSync + DynSend) {
+fn walk<'tcx>(mut visits: Vec<Visit<'tcx>>, visit: &(impl Fn(Visit<'tcx>) -> Vec<Visit<'tcx>> + DynSync + DynSend)) {
     while !visits.is_empty() {
-        let next = Mutex::new(Vec::new());
-        par_for_each_in(&visits[..], |first| {
-            let mut queue = VecDeque::from([first.clone()]);
-            for _ in 0..VISIT_CHUNK {
-                let Some(v) = queue.pop_front() else { return };
-                queue.extend(visit(v));
+        // The last one found first: of a function without a last instance, that
+        // follows one way to its end and does not fill the memory with the
+        // others.
+        for _ in 0..VISIT_CHUNK {
+            let Some(v) = visits.pop() else { return };
+            visits.extend(visit(v));
+        }
+        if visits.len() > 1 {
+            // Every other one: the last ones lead to less than the first ones.
+            let (mut mine, mut other) = (Vec::with_capacity(visits.len() / 2 + 1), Vec::with_capacity(visits.len() / 2));
+            for (k, v) in visits.into_iter().enumerate() {
+                if k % 2 == 0 { mine.push(v) } else { other.push(v) }
             }
-            next.lock().unwrap().extend(queue);
-        });
-        visits = next.into_inner().unwrap();
+            // (No thread waits for the others in between, only at the end.)
+            par_join(|| walk(mine, visit), || walk(other, visit));
+            return;
+        }
     }
 }
 
@@ -133,33 +201,45 @@ pub(crate) fn run<'tcx>(tcx: TyCtxt<'tcx>) {
         return;
     }
     let Some((main, _)) = tcx.entry_fn(()) else { return };
-    if !main.is_local() || tcx.generics_of(main).requires_monomorphization(tcx) {
+    // (Without a `start` function the collector ends with an error at once.)
+    if !main.is_local() || tcx.generics_of(main).requires_monomorphization(tcx) || tcx.lang_items().start_fn().is_none() {
         return;
     }
     let t0 = Instant::now();
     let main = Visit { instance: Instance::mono(tcx, main), span: DUMMY_SP, from: None };
+    if !MonoItem::Fn(main.instance).is_instantiable(tcx) {
+        return;
+    }
+    let stop = Stop { recursion_limit: tcx.recursion_limit().0, visits: AtomicUsize::new(0), stopped: AtomicBool::new(false) };
     let used = Seen::new();
     used.insert(main.instance);
     let mentioned = Mutex::new(Vec::new());
-    walk(vec![main], |v| {
-        let [mut uses, mentions] = items_of(tcx, &v, CollectionMode::UsedItems);
+    walk(vec![main], &|v| {
+        let [mut uses, mentions] = items_of(tcx, &v, CollectionMode::UsedItems, &stop);
         mentioned.lock().unwrap().extend(mentions);
         uses.retain(|u| used.insert(u.instance));
         uses
     });
+    if stop.stopped() {
+        if forge_ir::time::enabled() {
+            forge_ir::time::print(format_args!("left the functions of main to rustc after {} and {:?}", used.len(), t0.elapsed()));
+        }
+        return;
+    }
+    let t1 = Instant::now();
     // What is mentioned and not used is only checked. Known now that every
     // used function is.
     let checked = Seen::new();
     let unused = |v: &Visit<'tcx>| !used.contains(v.instance) && checked.insert(v.instance);
     let mut mentioned = mentioned.into_inner().unwrap();
     mentioned.retain(unused);
-    walk(mentioned, |v| {
-        let [_, mut mentions] = items_of(tcx, &v, CollectionMode::MentionedItems);
+    walk(mentioned, &|v| {
+        let [_, mut mentions] = items_of(tcx, &v, CollectionMode::MentionedItems, &stop);
         mentions.retain(unused);
         mentions
     });
     if forge_ir::time::enabled() {
-        forge_ir::time::print(format_args!("found {} functions used and {} mentioned from main in {:?}", used.len(), checked.len(), t0.elapsed()));
+        forge_ir::time::print(format_args!("found {} functions used and {} mentioned from main in {:?} and {:?}", used.len(), checked.len(), t1 - t0, t1.elapsed()));
     }
 }
 
@@ -185,6 +265,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("forge-mono-ahead-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        // Whether the last walk was made to its end.
+        let found = std::cell::Cell::new(false);
         let compile = |src: &str, ahead: bool| {
             std::fs::write(dir.join("main.rs"), src).unwrap();
             let object = dir.join("main.o");
@@ -201,7 +283,10 @@ mod tests {
                 .output()
                 .unwrap();
             let stderr = String::from_utf8(out.stderr).unwrap();
-            assert_eq!(stderr.contains("functions used and"), ahead, "{stderr}");
+            assert_eq!(stderr.contains("functions used and") || stderr.contains("left the functions of main"), ahead, "{stderr}");
+            if ahead {
+                found.set(stderr.contains("functions used and"));
+            }
             // (The files with those names are numbered at random.)
             let ours = |l: &&str| !l.starts_with("[forge]") && !l.contains(".long-type-");
             let report: Vec<String> = stderr.lines().filter(ours).map(str::to_string).collect();
@@ -250,12 +335,39 @@ fn main() { println!("{}", take::<1>() + take::<0>()); }
         let report = report.join("\n");
         assert!(report.contains("zero") && report.contains("while instantiating `fn take::<0>`"), "{report}");
 
+        // Many of one function on a way, but each of a smaller type.
+        let (object, report) = same(
+            r#"
+struct Wrap<T>(T);
+impl<T: Iterator<Item = u64>> Iterator for Wrap<T> { type Item = u64; #[inline(never)] fn next(&mut self) -> Option<u64> { self.0.next().map(|x| x + 1) } }
+macro_rules! wrap { ($e:expr;) => { $e }; ($e:expr; $x:tt $($r:tt)*) => { wrap!(Wrap($e); $($r)*) } }
+fn main() { println!("{}", wrap!(0..std::env::args().count() as u64; a b c d e f g h i j k l m n o p q r s t).sum::<u64>()); }
+"#,
+        );
+        assert!(object.is_some(), "{report:#?}");
+        assert!(found.get(), "this program has a last instance of every function");
+
         // No last instance.
         let (object, report) = same(
             r#"
 #[inline(never)]
 fn grow<T: std::fmt::Debug>(n: u32, t: T) { if n > 0 { grow(n - 1, (t, n)) } else { println!("{t:?}") } }
 fn main() { grow(std::env::args().count() as u32, ()); }
+"#,
+        );
+        assert!(object.is_none());
+        assert!(report.join("\n").contains("recursion limit while instantiating"), "{report:#?}");
+
+        assert!(!found.get());
+
+        // Nor here, and four new ones from each.
+        let (object, report) = same(
+            r#"
+#[inline(never)]
+fn one<T>(n: u32) -> usize { if n == 0 { size_of::<T>() } else { one::<(T, u8)>(n - 1) + one::<[T; 2]>(n - 1) + two::<(T, u8)>(n - 1) + two::<[T; 2]>(n - 1) } }
+#[inline(never)]
+fn two<T>(n: u32) -> usize { if n == 0 { align_of::<T>() } else { two::<(u8, T)>(n - 1) + two::<[T; 3]>(n - 1) + one::<(u8, T)>(n - 1) + one::<[T; 3]>(n - 1) } }
+fn main() { println!("{}", one::<u8>(std::env::args().count() as u32)); }
 "#,
         );
         assert!(object.is_none());
