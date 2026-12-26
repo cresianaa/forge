@@ -1621,6 +1621,31 @@ manifest as damaged, as with `final-link` above.
 `FORGE_STORE_COMPRESS=0` stores plain files, one per output, as on every other
 volume. Nothing of this applies on Unix or where blocks can be shared.
 
+**What a hit on Windows does not do again.** Two things only depend on the
+bytes of a file, and were worked out by every unit that met it:
+
+* Whether a proc-macro is pure (see "Limits" below). For `x86_64-pc-windows-gnu`
+  that is a walk through its code (`pe_reach.rs`), 75 ms of CPU for each.
+  `$FORGE_HOME/cache/macro-scan/` keeps the three answers about a library
+  (`macro_traits.rs`) under the digest of its bytes and of the code that
+  judges, so a Forge that judges differently scans again. A record is only
+  written for bytes that were hashed, and any other content of the file is no
+  record. Above 1024 records the older half goes. What the dependencies of
+  the library make of it is not in the record: each unit works that out.
+* The digest of an `--extern` file whose stamp is not the recorded one. In
+  `check` and `clippy` builds that is every `.rmeta`: Cargo sets its time back
+  to the start of the unit once rustc is done. A unit asks three times about
+  each, and read it three times. It now reads it once, and the digest of a
+  file of 2 MiB or more is kept next to it for the units after that
+  (`.forge-ids/<file>.digest`, with the stamp). Both need a file that had
+  settled before it was read, as any stamp does: one written less than 20 ms
+  before is read each time, since another write could leave the same stamp.
+
+Builds that take everything from the store, five to seven alternating runs,
+Ryzen 5 5600, NTFS: 111 `check` units, 14 of them proc-macros, go from 5.1 to
+3.9 s of CPU (1.29 to 1.18 s of wall time), and nine crates that use one
+`.rmeta` of 76 MB from 2.5 to 1.7 s (1.49 to 1.06 s).
+
 **Security.** Every blob is named by the BLAKE3 digest of its bytes, and every
 manifest records the digest and size of each output, so a hit verifies all
 it restores before anything reaches `target/`: a damaged or tampered entry is
